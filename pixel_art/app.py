@@ -32,6 +32,7 @@ class PixelArtApp:
         self.panel.save_btn.action     = self._save_canvas
         self.panel.save_bin_btn.action = self._save_canvas_binary
         self.panel.load_bin_btn.action = self._load_canvas_binary
+        self.panel.on_palette_colour_changed = self._replace_canvas_colour
 
         self._recalc_canvas_pos()
 
@@ -51,6 +52,7 @@ class PixelArtApp:
         self._sel_rel_mask = None           # (h, w) bool — mask within bounding box during move
         self._sel_pixels   = None           # (h, w, 3) uint8 lifted pixels during move
         self._sel_copy     = False          # True when Ctrl+drag (copy, not cut)
+        self._sel_swatch_ids = None         # (h, w) int32 lifted swatch ids during move
         self._drag_start_cell = None
         self._drag_anchor_tl  = None
 
@@ -116,7 +118,9 @@ class PixelArtApp:
                     self._paint_at(event.pos, initial=True)
             # Off-canvas clicks do nothing to the selection
         elif event.button == 3:
-            if self.renderer.is_on_canvas(*event.pos, self.canvas_x, self.canvas_y):
+            if self.panel.is_on_panel(event.pos):
+                self.panel.handle_right_click(event.pos)
+            elif self.renderer.is_on_canvas(*event.pos, self.canvas_x, self.canvas_y):
                 if self.panel.tool == "marquee":
                     self._marquee_right_down(event.pos)
                 else:
@@ -165,12 +169,15 @@ class PixelArtApp:
             if not initial:
                 return
             color = np.array(self.panel.get_current_rgb(), dtype=np.uint8)
+            swatch_id = self.panel.get_active_swatch_id()
             if self._sel_mask is not None:
-                old = self.canvas.pixels.copy()
-                self.canvas.flood_fill(row, col, color)
-                self.canvas.pixels[~self._sel_mask] = old[~self._sel_mask]
+                old_pixels = self.canvas.pixels.copy()
+                old_ids = self.canvas.swatch_ids.copy()
+                self.canvas.flood_fill(row, col, color, swatch_id)
+                self.canvas.pixels[~self._sel_mask] = old_pixels[~self._sel_mask]
+                self.canvas.swatch_ids[~self._sel_mask] = old_ids[~self._sel_mask]
             else:
-                self.canvas.flood_fill(row, col, color)
+                self.canvas.flood_fill(row, col, color, swatch_id)
             self.renderer.mark_dirty()
             return
 
@@ -179,14 +186,17 @@ class PixelArtApp:
         self._last_cell = (row, col)
 
         radius = self.panel.get_brush_radius()
-        color = (np.array([255, 255, 255], dtype=np.uint8)
-                 if tool == "erase"
-                 else np.array(self.panel.get_current_rgb(), dtype=np.uint8))
+        if tool == "erase":
+            color = np.array([255, 255, 255], dtype=np.uint8)
+            swatch_id = -1
+        else:
+            color = np.array(self.panel.get_current_rgb(), dtype=np.uint8)
+            swatch_id = self.panel.get_active_swatch_id()
 
         if self._sel_mask is not None:
-            self._paint_brush_masked(row, col, color, radius)
+            self._paint_brush_masked(row, col, color, radius, swatch_id)
         else:
-            self.canvas.paint_brush(row, col, color, radius)
+            self.canvas.paint_brush(row, col, color, radius, swatch_id)
         self.renderer.mark_dirty()
 
     def _erase_at(self, screen_pos):
@@ -197,12 +207,12 @@ class PixelArtApp:
         white = np.array([255, 255, 255], dtype=np.uint8)
         radius = self.panel.get_brush_radius()
         if self._sel_mask is not None:
-            self._paint_brush_masked(row, col, white, radius)
+            self._paint_brush_masked(row, col, white, radius, -1)
         else:
-            self.canvas.paint_brush(row, col, white, radius)
+            self.canvas.paint_brush(row, col, white, radius, -1)
         self.renderer.mark_dirty()
 
-    def _paint_brush_masked(self, row, col, color, radius):
+    def _paint_brush_masked(self, row, col, color, radius, swatch_id=-1):
         """Paint brush circle onto canvas, touching only selected pixels."""
         for dr in range(-radius, radius + 1):
             for dc in range(-radius, radius + 1):
@@ -210,6 +220,7 @@ class PixelArtApp:
                     r, c = row + dr, col + dc
                     if self.canvas.is_valid(r, c) and self._sel_mask[r, c]:
                         self.canvas.pixels[r, c] = color
+                        self.canvas.swatch_ids[r, c] = swatch_id
 
     def _pick_colour_at(self, screen_pos):
         row, col = self.renderer.screen_to_canvas(*screen_pos, self.canvas_x, self.canvas_y)
@@ -337,9 +348,10 @@ class PixelArtApp:
                 h  = r2c - r1c + 1;       w  = c2c - c1c + 1
                 self._sel_mask[r1c:r2c + 1, c1c:c2c + 1] = \
                     self._sel_rel_mask[sr:sr + h, sc:sc + w]
-        self._sel_pixels   = None
-        self._sel_rel_mask = None
-        self._sel_copy     = False
+        self._sel_pixels     = None
+        self._sel_rel_mask   = None
+        self._sel_swatch_ids = None
+        self._sel_copy       = False
         if self._sel_mask.any():
             self._update_bounding_box()
             self._marquee_state = "selected"
@@ -388,47 +400,62 @@ class PixelArtApp:
             src  = self._sel_pixels[sr:sr + h, sc:sc + w]
             mask = self._sel_rel_mask[sr:sr + h, sc:sc + w]
             dst[mask] = src[mask]
+            if self._sel_swatch_ids is not None:
+                dst_ids = self.canvas.swatch_ids[r1:r2 + 1, c1:c2 + 1]
+                src_ids = self._sel_swatch_ids[sr:sr + h, sc:sc + w]
+                dst_ids[mask] = src_ids[mask]
         self.renderer.mark_dirty()
 
     def _lift_selection(self):
         """Copy selected pixels into floating buffer; blank them on canvas."""
         r1, c1, r2, c2 = self._sel_r1, self._sel_c1, self._sel_r2, self._sel_c2
-        self._sel_rel_mask = self._sel_mask[r1:r2 + 1, c1:c2 + 1].copy()
-        self._sel_pixels   = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_rel_mask   = self._sel_mask[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_pixels     = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_swatch_ids = self.canvas.swatch_ids[r1:r2 + 1, c1:c2 + 1].copy()
         canvas_slice = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1]
         canvas_slice[self._sel_rel_mask] = 255
+        self.canvas.swatch_ids[r1:r2 + 1, c1:c2 + 1][self._sel_rel_mask] = -1
         self._sel_mask = None
         self.renderer.mark_dirty()
 
     def _copy_selection(self):
         """Copy selected pixels into floating buffer WITHOUT erasing source."""
         r1, c1, r2, c2 = self._sel_r1, self._sel_c1, self._sel_r2, self._sel_c2
-        self._sel_rel_mask = self._sel_mask[r1:r2 + 1, c1:c2 + 1].copy()
-        self._sel_pixels   = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_rel_mask   = self._sel_mask[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_pixels     = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_swatch_ids = self.canvas.swatch_ids[r1:r2 + 1, c1:c2 + 1].copy()
         self._sel_mask = None
 
     def _deselect(self):
         """Stamp any float, clear selection entirely, return to idle."""
         if self._sel_pixels is not None:
             self._stamp_float()
-        self._sel_pixels   = None
-        self._sel_rel_mask = None
-        self._sel_mask     = None
-        self._sel_copy     = False
-        self._marquee_state = "idle"
+        self._sel_pixels     = None
+        self._sel_rel_mask   = None
+        self._sel_swatch_ids = None
+        self._sel_mask       = None
+        self._sel_copy       = False
+        self._marquee_state  = "idle"
 
     def _delete_selection(self):
         """Erase the selected pixels and clear the selection."""
         if self._sel_pixels is not None:
             # During move: float is dropped (in move-mode source already blanked)
-            self._sel_pixels   = None
-            self._sel_rel_mask = None
+            self._sel_pixels     = None
+            self._sel_rel_mask   = None
+            self._sel_swatch_ids = None
         elif self._sel_mask is not None:
             self.canvas.pixels[self._sel_mask] = 255
             self.renderer.mark_dirty()
         self._sel_mask  = None
         self._sel_copy  = False
         self._marquee_state = "idle"
+
+    def _replace_canvas_colour(self, swatch_id, new_rgb):
+        mask = self.canvas.swatch_ids == swatch_id
+        if mask.any():
+            self.canvas.pixels[mask] = new_rgb
+            self.renderer.mark_dirty()
 
     def _clear_canvas(self):
         self.canvas.clear()
@@ -474,6 +501,7 @@ class PixelArtApp:
                   f"got {pixels.shape} {pixels.dtype}")
             return
         self.canvas.pixels[:] = pixels
+        self.canvas.swatch_ids[:] = -1
         self.renderer.mark_dirty()
         print(f"Loaded: {path}")
 

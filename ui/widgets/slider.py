@@ -23,6 +23,7 @@ class Slider:
         self.focused = False
         self.bar_rect = None
         self.pin_rect = None
+        self.on_change = None
 
     def draw(self, screen, x, y):
         self.bar_rect = pygame.Rect(x + self.bar_x_offset + self.left_padding, y + self.top_padding, self.bar_width, self.bar_height)
@@ -51,7 +52,11 @@ class Slider:
             return
         mouse_x = max(self.bar_rect.left, min(mouse_x, self.bar_rect.right))
         t = (mouse_x - self.bar_rect.left) / self.bar_width
-        self.value = int(self.min + t * (self.max - self.min))
+        new_val = int(self.min + t * (self.max - self.min))
+        if new_val != self.value:
+            self.value = new_val
+            if self.on_change:
+                self.on_change(self.value)
 
     def is_clicked(self, event):
         self.dragging = True

@@ -35,12 +35,18 @@ class PalettePanel:
         self.screen_height = screen_height
         self.component_list = []
         self.tool = "brush"
+        self._active_swatch = None
+        self._active_swatch_rgb = None
+        self.on_palette_colour_changed = None
         self._build()
 
     def _build(self):
         self.hue_slider = Slider(self.fonts.small_font, 0, 360, WIDTH - 120, default_value=0, top_padding=2)
         self.sat_slider = Slider(self.fonts.small_font, 0, 100, WIDTH - 120, default_value=100, top_padding=2)
         self.val_slider = Slider(self.fonts.small_font, 0, 100, WIDTH - 120, default_value=0, top_padding=2)
+        self.hue_slider.on_change = self._on_slider_change
+        self.sat_slider.on_change = self._on_slider_change
+        self.val_slider.on_change = self._on_slider_change
 
         self.colour_preview = ColourPreview(50, 50, self.hue_slider, self.sat_slider, self.val_slider)
 
@@ -57,10 +63,8 @@ class PalettePanel:
         for row_start in range(0, len(PALETTE), SWATCHES_PER_ROW):
             row = []
             for h, s, v in PALETTE[row_start:row_start + SWATCHES_PER_ROW]:
-                swatch = PaletteSwatch(
-                    h, s, v,
-                    action=lambda _h=h, _s=s, _v=v: self._pick_swatch(_h, _s, _v),
-                )
+                swatch = PaletteSwatch(h, s, v, action=None)
+                swatch.action = lambda sw=swatch: self._pick_swatch(sw)
                 row.append(swatch)
             self.palette_rows.append(row)
 
@@ -106,19 +110,59 @@ class PalettePanel:
         self.pick_btn.focused  = (tool == "pick")
         self.sel_btn.focused   = (tool == "marquee")
 
-    def _pick_swatch(self, h, s, v):
-        self.hue_slider.value = int(round(h))
-        self.sat_slider.value = int(round(s * 100))
-        self.val_slider.value = int(round(v * 100))
+    def _pick_swatch(self, swatch):
+        if self._active_swatch and self._active_swatch is not swatch:
+            self._active_swatch.focused = False
+        self._active_swatch = swatch
+        swatch.focused = True
+        self._active_swatch_rgb = hsv2rgb(swatch.h, swatch.s, swatch.v)
+        self.hue_slider.value = int(round(swatch.h))
+        self.sat_slider.value = int(round(swatch.s * 100))
+        self.val_slider.value = int(round(swatch.v * 100))
+
+    def _on_slider_change(self, _):
+        if self._active_swatch is None:
+            return
+        old_rgb = self._active_swatch_rgb
+        h = self.hue_slider.value
+        s = self.sat_slider.value / 100.0
+        v = self.val_slider.value / 100.0
+        new_rgb = hsv2rgb(h, s, v)
+        if new_rgb == old_rgb:
+            return
+        self._active_swatch.h = h
+        self._active_swatch.s = s
+        self._active_swatch.v = v
+        self._active_swatch_rgb = new_rgb
+        if self.on_palette_colour_changed:
+            self.on_palette_colour_changed(self._active_swatch.swatch_id, new_rgb)
+
+    def get_active_swatch_id(self):
+        return self._active_swatch.swatch_id if self._active_swatch is not None else -1
+
+    def handle_right_click(self, pos):
+        for row in self.palette_rows:
+            for swatch in row:
+                if swatch.collide_with(pos):
+                    self._duplicate_swatch(swatch)
+                    return True
+        return False
+
+    def _duplicate_swatch(self, swatch):
+        new_swatch = PaletteSwatch(swatch.h, swatch.s, swatch.v, action=None)
+        new_swatch.action = lambda sw=new_swatch: self._pick_swatch(sw)
+        if self.palette_rows and len(self.palette_rows[-1]) < SWATCHES_PER_ROW:
+            self.palette_rows[-1].append(new_swatch)
+        else:
+            self.palette_rows.append([new_swatch])
+        self._rebuild_component_list()
 
     def _save_color_to_palette(self):
         h = self.hue_slider.value
         s = self.sat_slider.value / 100.0
         v = self.val_slider.value / 100.0
-        swatch = PaletteSwatch(
-            h, s, v,
-            action=lambda _h=h, _s=s, _v=v: self._pick_swatch(_h, _s, _v),
-        )
+        swatch = PaletteSwatch(h, s, v, action=None)
+        swatch.action = lambda sw=swatch: self._pick_swatch(sw)
         if self.palette_rows and len(self.palette_rows[-1]) < SWATCHES_PER_ROW:
             self.palette_rows[-1].append(swatch)
         else:

@@ -11,12 +11,15 @@ class PaletteSwatch:
 
     CELL = 30
     PAD = 1
+    _next_id = 0
 
     def __init__(self, h, s, v, action, left_padding=0, top_padding=0):
         self.h = h
         self.s = s
         self.v = v
         self.action = action
+        self.swatch_id = PaletteSwatch._next_id
+        PaletteSwatch._next_id += 1
         self.width = self.CELL
         self.height = self.CELL + top_padding
         self.left_padding = left_padding
