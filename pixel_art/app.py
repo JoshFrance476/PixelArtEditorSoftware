@@ -41,12 +41,18 @@ class PixelArtApp:
         self._last_cell = None
 
         # Marquee selection state
-        self._marquee_state = "idle"   # "idle" | "drawing" | "selected" | "moving"
+        # States: "idle" | "drawing" | "removing" | "selected" | "moving"
+        # _sel_mask is None iff state is "idle" or "moving".
+        # _sel_pixels/_sel_rel_mask are set only during "moving".
+        self._marquee_state   = "idle"
         self._sel_r1 = self._sel_c1 = 0
-        self._sel_r2 = self._sel_c2 = 0   # inclusive canvas coords
-        self._sel_pixels = None            # (h, w, 3) uint8 lifted pixels, or None
-        self._drag_start_cell  = None      # (row, col) where drag began
-        self._drag_anchor_tl   = None      # (r1, c1) of selection at move drag start
+        self._sel_r2 = self._sel_c2 = 0    # bounding box (inclusive)
+        self._sel_mask     = None           # (rows, cols) bool — persistent selection mask
+        self._sel_rel_mask = None           # (h, w) bool — mask within bounding box during move
+        self._sel_pixels   = None           # (h, w, 3) uint8 lifted pixels during move
+        self._sel_copy     = False          # True when Ctrl+drag (copy, not cut)
+        self._drag_start_cell = None
+        self._drag_anchor_tl  = None
 
     def tick(self, events):
         for event in events:
@@ -78,8 +84,13 @@ class PixelArtApp:
                 self._adjust_zoom(1)
             elif event.key == pygame.K_MINUS:
                 self._adjust_zoom(-1)
+            elif event.key == pygame.K_ESCAPE:
+                self._deselect()
             elif event.key in (pygame.K_DELETE, pygame.K_BACKSPACE):
-                self._clear_canvas()
+                if self._sel_mask is not None or self._sel_pixels is not None:
+                    self._delete_selection()
+                else:
+                    self._clear_canvas()
         elif event.type == pygame.VIDEORESIZE:
             self.panel.screen_height = event.h
             self._recalc_canvas_pos()
@@ -90,25 +101,24 @@ class PixelArtApp:
             if component is not None:
                 prev_tool = self.panel.tool
                 component.is_clicked(event)
+                # Switching away while mid-operation: finalize cleanly
                 if prev_tool == "marquee" and self.panel.tool != "marquee":
-                    self._commit_selection()
+                    self._finalize_marquee_state()
                 self._dragged_slider = component if isinstance(component, Slider) else None
             elif self.renderer.is_on_canvas(*event.pos, self.canvas_x, self.canvas_y):
                 if self.panel.tool == "pick":
                     self._pick_colour_at(event.pos)
                 elif self.panel.tool == "marquee":
-                    self._marquee_down(event.pos)
+                    self._marquee_left_down(event.pos)
                 else:
                     self._painting = True
                     self._last_cell = None
                     self._paint_at(event.pos, initial=True)
-            elif self.panel.tool == "marquee" and self._marquee_state in ("selected", "moving"):
-                # Clicked off canvas while selection exists — commit and deselect
-                self._commit_selection()
+            # Off-canvas clicks do nothing to the selection
         elif event.button == 3:
             if self.renderer.is_on_canvas(*event.pos, self.canvas_x, self.canvas_y):
                 if self.panel.tool == "marquee":
-                    self._commit_selection()
+                    self._marquee_right_down(event.pos)
                 else:
                     self._erasing = True
                     self._last_cell = None
@@ -124,18 +134,25 @@ class PixelArtApp:
             self._painting = False
             self._last_cell = None
         elif event.button == 3:
-            self._erasing = False
-            self._last_cell = None
+            if self.panel.tool == "marquee" and self._marquee_state == "removing":
+                self._finish_removing()
+            else:
+                self._erasing = False
+                self._last_cell = None
 
     def _on_mouse_motion(self, event):
         if self._dragged_slider:
             self._dragged_slider.is_dragged(event)
-        elif self.panel.tool == "marquee" and self._marquee_state in ("drawing", "moving"):
+        elif self.panel.tool == "marquee" and self._marquee_state in ("drawing", "removing", "moving"):
             self._marquee_motion(event.pos)
         elif self._painting:
             self._paint_at(event.pos, initial=False)
         elif self._erasing:
             self._erase_at(event.pos)
+
+    # ------------------------------------------------------------------
+    # Painting — constrained to selection mask when one is active
+    # ------------------------------------------------------------------
 
     def _paint_at(self, screen_pos, initial=False):
         row, col = self.renderer.screen_to_canvas(*screen_pos, self.canvas_x, self.canvas_y)
@@ -148,7 +165,12 @@ class PixelArtApp:
             if not initial:
                 return
             color = np.array(self.panel.get_current_rgb(), dtype=np.uint8)
-            self.canvas.flood_fill(row, col, color)
+            if self._sel_mask is not None:
+                old = self.canvas.pixels.copy()
+                self.canvas.flood_fill(row, col, color)
+                self.canvas.pixels[~self._sel_mask] = old[~self._sel_mask]
+            else:
+                self.canvas.flood_fill(row, col, color)
             self.renderer.mark_dirty()
             return
 
@@ -157,10 +179,13 @@ class PixelArtApp:
         self._last_cell = (row, col)
 
         radius = self.panel.get_brush_radius()
-        if tool == "erase":
-            self.canvas.paint_brush(row, col, np.array([255, 255, 255], dtype=np.uint8), radius)
+        color = (np.array([255, 255, 255], dtype=np.uint8)
+                 if tool == "erase"
+                 else np.array(self.panel.get_current_rgb(), dtype=np.uint8))
+
+        if self._sel_mask is not None:
+            self._paint_brush_masked(row, col, color, radius)
         else:
-            color = np.array(self.panel.get_current_rgb(), dtype=np.uint8)
             self.canvas.paint_brush(row, col, color, radius)
         self.renderer.mark_dirty()
 
@@ -169,8 +194,22 @@ class PixelArtApp:
         if not self.canvas.is_valid(row, col) or (row, col) == self._last_cell:
             return
         self._last_cell = (row, col)
-        self.canvas.paint_brush(row, col, np.array([255, 255, 255], dtype=np.uint8), self.panel.get_brush_radius())
+        white = np.array([255, 255, 255], dtype=np.uint8)
+        radius = self.panel.get_brush_radius()
+        if self._sel_mask is not None:
+            self._paint_brush_masked(row, col, white, radius)
+        else:
+            self.canvas.paint_brush(row, col, white, radius)
         self.renderer.mark_dirty()
+
+    def _paint_brush_masked(self, row, col, color, radius):
+        """Paint brush circle onto canvas, touching only selected pixels."""
+        for dr in range(-radius, radius + 1):
+            for dc in range(-radius, radius + 1):
+                if dr * dr + dc * dc <= radius * radius:
+                    r, c = row + dr, col + dc
+                    if self.canvas.is_valid(r, c) and self._sel_mask[r, c]:
+                        self.canvas.pixels[r, c] = color
 
     def _pick_colour_at(self, screen_pos):
         row, col = self.renderer.screen_to_canvas(*screen_pos, self.canvas_x, self.canvas_y)
@@ -184,42 +223,77 @@ class PixelArtApp:
     # Marquee tool
     # ------------------------------------------------------------------
 
-    def _marquee_down(self, screen_pos):
+    def _paint_selection_at(self, row, col):
+        radius = self.panel.get_brush_radius()
+        for dr in range(-radius, radius + 1):
+            for dc in range(-radius, radius + 1):
+                if dr * dr + dc * dc <= radius * radius:
+                    r, c = row + dr, col + dc
+                    if self.canvas.is_valid(r, c):
+                        self._sel_mask[r, c] = True
+
+    def _remove_selection_at(self, row, col):
+        if self._sel_mask is None:
+            return
+        radius = self.panel.get_brush_radius()
+        for dr in range(-radius, radius + 1):
+            for dc in range(-radius, radius + 1):
+                if dr * dr + dc * dc <= radius * radius:
+                    r, c = row + dr, col + dc
+                    if self.canvas.is_valid(r, c):
+                        self._sel_mask[r, c] = False
+
+    def _update_bounding_box(self):
+        if self._sel_mask is None or not self._sel_mask.any():
+            return
+        rows_idx = np.where(self._sel_mask.any(axis=1))[0]
+        cols_idx = np.where(self._sel_mask.any(axis=0))[0]
+        self._sel_r1 = int(rows_idx[0])
+        self._sel_r2 = int(rows_idx[-1])
+        self._sel_c1 = int(cols_idx[0])
+        self._sel_c2 = int(cols_idx[-1])
+
+    def _marquee_left_down(self, screen_pos):
         row, col = self.renderer.screen_to_canvas(*screen_pos, self.canvas_x, self.canvas_y)
 
-        if self._marquee_state in ("selected", "moving"):
+        if self._marquee_state == "selected":
             if self._sel_contains(row, col):
-                if self._marquee_state == "selected":
+                # Click inside: start moving
+                mods = pygame.key.get_mods()
+                if mods & pygame.KMOD_CTRL:
+                    self._copy_selection()
+                    self._sel_copy = True
+                else:
                     self._lift_selection()
-                    self._marquee_state = "moving"
-                    self._drag_start_cell = (row, col)
-                    self._drag_anchor_tl  = (self._sel_r1, self._sel_c1)
-                # already moving — ignore extra clicks
-            else:
-                self._commit_selection()
-                # start a fresh selection
-                self._marquee_state = "drawing"
-                self._sel_r1 = self._sel_r2 = row
-                self._sel_c1 = self._sel_c2 = col
+                    self._sel_copy = False
+                self._marquee_state = "moving"
                 self._drag_start_cell = (row, col)
-        else:
+                self._drag_anchor_tl  = (self._sel_r1, self._sel_c1)
+            else:
+                # Click outside: add to existing selection
+                self._marquee_state = "drawing"
+                self._paint_selection_at(row, col)
+        elif self._marquee_state == "idle":
+            self._sel_mask = np.zeros((self.canvas.rows, self.canvas.cols), dtype=bool)
             self._marquee_state = "drawing"
-            self._sel_r1 = self._sel_r2 = row
-            self._sel_c1 = self._sel_c2 = col
-            self._drag_start_cell = (row, col)
+            self._paint_selection_at(row, col)
+        # "drawing", "removing": mouse is already held, ignore re-down
+        # "moving": ignore
+
+    def _marquee_right_down(self, screen_pos):
+        row, col = self.renderer.screen_to_canvas(*screen_pos, self.canvas_x, self.canvas_y)
+        if self._sel_mask is None:
+            return
+        self._marquee_state = "removing"
+        self._remove_selection_at(row, col)
 
     def _marquee_motion(self, screen_pos):
         row, col = self.renderer.screen_to_canvas(*screen_pos, self.canvas_x, self.canvas_y)
 
         if self._marquee_state == "drawing":
-            row = max(0, min(self.canvas.rows - 1, row))
-            col = max(0, min(self.canvas.cols - 1, col))
-            sr, sc = self._drag_start_cell
-            self._sel_r1 = min(sr, row)
-            self._sel_c1 = min(sc, col)
-            self._sel_r2 = max(sr, row)
-            self._sel_c2 = max(sc, col)
-
+            self._paint_selection_at(row, col)
+        elif self._marquee_state == "removing":
+            self._remove_selection_at(row, col)
         elif self._marquee_state == "moving":
             dr = row - self._drag_start_cell[0]
             dc = col - self._drag_start_cell[1]
@@ -232,51 +306,128 @@ class PixelArtApp:
 
     def _marquee_up(self):
         if self._marquee_state == "drawing":
-            # A single-pixel drag still counts as a valid 1×1 selection
-            self._marquee_state = "selected"
+            if self._sel_mask is not None and self._sel_mask.any():
+                self._update_bounding_box()
+                self._marquee_state = "selected"
+            else:
+                self._sel_mask = None
+                self._marquee_state = "idle"
         elif self._marquee_state == "moving":
+            self._finish_move()
+
+    def _finish_removing(self):
+        if self._sel_mask is not None and self._sel_mask.any():
+            self._update_bounding_box()
             self._marquee_state = "selected"
+        else:
+            self._sel_mask = None
+            self._marquee_state = "idle"
+
+    def _finish_move(self):
+        """Stamp the floating selection, update _sel_mask to its new position."""
+        self._stamp_float()
+        # Rebuild selection mask at the (possibly clipped) destination
+        self._sel_mask = np.zeros((self.canvas.rows, self.canvas.cols), dtype=bool)
+        if self._sel_rel_mask is not None:
+            r1c = max(0, self._sel_r1);  c1c = max(0, self._sel_c1)
+            r2c = min(self.canvas.rows - 1, self._sel_r2)
+            c2c = min(self.canvas.cols - 1, self._sel_c2)
+            if r2c >= r1c and c2c >= c1c:
+                sr = r1c - self._sel_r1;  sc = c1c - self._sel_c1
+                h  = r2c - r1c + 1;       w  = c2c - c1c + 1
+                self._sel_mask[r1c:r2c + 1, c1c:c2c + 1] = \
+                    self._sel_rel_mask[sr:sr + h, sc:sc + w]
+        self._sel_pixels   = None
+        self._sel_rel_mask = None
+        self._sel_copy     = False
+        if self._sel_mask.any():
+            self._update_bounding_box()
+            self._marquee_state = "selected"
+        else:
+            self._sel_mask = None
+            self._marquee_state = "idle"
+
+    def _finalize_marquee_state(self):
+        """Bring any in-progress marquee op to a clean resting state."""
+        if self._marquee_state == "moving":
+            self._finish_move()
+        elif self._marquee_state in ("drawing", "removing"):
+            if self._sel_mask is not None and self._sel_mask.any():
+                self._update_bounding_box()
+                self._marquee_state = "selected"
+            else:
+                self._sel_mask = None
+                self._marquee_state = "idle"
 
     def _sel_contains(self, row, col):
-        return (self._sel_r1 <= row <= self._sel_r2 and
-                self._sel_c1 <= col <= self._sel_c2)
+        if self._marquee_state in ("drawing", "selected", "removing"):
+            if self._sel_mask is None or not self.canvas.is_valid(row, col):
+                return False
+            return bool(self._sel_mask[row, col])
+        elif self._marquee_state == "moving":
+            if self._sel_rel_mask is None:
+                return False
+            local_r = row - self._sel_r1
+            local_c = col - self._sel_c1
+            h, w = self._sel_rel_mask.shape
+            if 0 <= local_r < h and 0 <= local_c < w:
+                return bool(self._sel_rel_mask[local_r, local_c])
+        return False
 
-    def _lift_selection(self):
-        """Copy pixels out of canvas into floating buffer; blank the source area."""
-        self._sel_pixels = self.canvas.pixels[
-            self._sel_r1:self._sel_r2 + 1,
-            self._sel_c1:self._sel_c2 + 1,
-        ].copy()
-        self.canvas.pixels[
-            self._sel_r1:self._sel_r2 + 1,
-            self._sel_c1:self._sel_c2 + 1,
-        ] = 255
+    def _stamp_float(self):
+        """Write floating pixels to canvas. Does not touch state."""
+        if self._sel_pixels is None or self._sel_rel_mask is None:
+            return
+        r1 = max(0, self._sel_r1);  c1 = max(0, self._sel_c1)
+        r2 = min(self.canvas.rows - 1, self._sel_r2)
+        c2 = min(self.canvas.cols - 1, self._sel_c2)
+        if r2 >= r1 and c2 >= c1:
+            sr = r1 - self._sel_r1;  sc = c1 - self._sel_c1
+            h  = r2 - r1 + 1;        w  = c2 - c1 + 1
+            dst  = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1]
+            src  = self._sel_pixels[sr:sr + h, sc:sc + w]
+            mask = self._sel_rel_mask[sr:sr + h, sc:sc + w]
+            dst[mask] = src[mask]
         self.renderer.mark_dirty()
 
-    def _commit_selection(self):
-        """Stamp floating pixels back onto canvas and reset to idle."""
+    def _lift_selection(self):
+        """Copy selected pixels into floating buffer; blank them on canvas."""
+        r1, c1, r2, c2 = self._sel_r1, self._sel_c1, self._sel_r2, self._sel_c2
+        self._sel_rel_mask = self._sel_mask[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_pixels   = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1].copy()
+        canvas_slice = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1]
+        canvas_slice[self._sel_rel_mask] = 255
+        self._sel_mask = None
+        self.renderer.mark_dirty()
+
+    def _copy_selection(self):
+        """Copy selected pixels into floating buffer WITHOUT erasing source."""
+        r1, c1, r2, c2 = self._sel_r1, self._sel_c1, self._sel_r2, self._sel_c2
+        self._sel_rel_mask = self._sel_mask[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_pixels   = self.canvas.pixels[r1:r2 + 1, c1:c2 + 1].copy()
+        self._sel_mask = None
+
+    def _deselect(self):
+        """Stamp any float, clear selection entirely, return to idle."""
         if self._sel_pixels is not None:
-            sel_h, sel_w = self._sel_pixels.shape[:2]
-            for i in range(sel_h):
-                for j in range(sel_w):
-                    cr = self._sel_r1 + i
-                    cc = self._sel_c1 + j
-                    if self.canvas.is_valid(cr, cc):
-                        self.canvas.pixels[cr, cc] = self._sel_pixels[i, j]
-            self._sel_pixels = None
-            self.renderer.mark_dirty()
+            self._stamp_float()
+        self._sel_pixels   = None
+        self._sel_rel_mask = None
+        self._sel_mask     = None
+        self._sel_copy     = False
         self._marquee_state = "idle"
 
     def _delete_selection(self):
-        """Erase the selected region. Discards floating pixels if mid-move."""
+        """Erase the selected pixels and clear the selection."""
         if self._sel_pixels is not None:
-            self._sel_pixels = None          # already erased from canvas on lift
-        else:
-            r1 = max(0, self._sel_r1);  c1 = max(0, self._sel_c1)
-            r2 = min(self.canvas.rows - 1, self._sel_r2)
-            c2 = min(self.canvas.cols - 1, self._sel_c2)
-            self.canvas.pixels[r1:r2 + 1, c1:c2 + 1] = 255
+            # During move: float is dropped (in move-mode source already blanked)
+            self._sel_pixels   = None
+            self._sel_rel_mask = None
+        elif self._sel_mask is not None:
+            self.canvas.pixels[self._sel_mask] = 255
             self.renderer.mark_dirty()
+        self._sel_mask  = None
+        self._sel_copy  = False
         self._marquee_state = "idle"
 
     def _clear_canvas(self):
@@ -319,7 +470,8 @@ class PixelArtApp:
             print(f"Failed to load {path}: {e}")
             return
         if pixels.shape != self.canvas.pixels.shape or pixels.dtype != np.uint8:
-            print(f"Incompatible canvas: expected shape {self.canvas.pixels.shape} uint8, got {pixels.shape} {pixels.dtype}")
+            print(f"Incompatible canvas: expected shape {self.canvas.pixels.shape} uint8, "
+                  f"got {pixels.shape} {pixels.dtype}")
             return
         self.canvas.pixels[:] = pixels
         self.renderer.mark_dirty()
@@ -338,6 +490,10 @@ class PixelArtApp:
         self.canvas_x = PANEL_WIDTH + max(0, (canvas_area_w - self.renderer.display_width) // 2)
         self.canvas_y = max(0, (sh - self.renderer.display_height) // 2)
 
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+
     def _render(self):
         self.screen.fill(BG_COLOR)
         self.renderer.render(self.screen, self.canvas_x, self.canvas_y)
@@ -345,79 +501,162 @@ class PixelArtApp:
         self._draw_brush_cursor()
         self.panel.draw(self.screen)
         self._draw_status_bar()
+        self._update_cursor()
+
+    def _update_cursor(self):
+        if self._marquee_state == "moving":
+            pygame.mouse.set_cursor(pygame.SYSTEM_CURSOR_SIZEALL)
+            return
+        if self.panel.tool == "marquee":
+            if self._marquee_state == "selected":
+                mx, my = pygame.mouse.get_pos()
+                row, col = self.renderer.screen_to_canvas(mx, my, self.canvas_x, self.canvas_y)
+                if self._sel_contains(row, col):
+                    pygame.mouse.set_cursor(pygame.SYSTEM_CURSOR_SIZEALL)
+                    return
+            pygame.mouse.set_cursor(pygame.SYSTEM_CURSOR_CROSSHAIR)
+        else:
+            pygame.mouse.set_cursor(pygame.SYSTEM_CURSOR_ARROW)
 
     def _draw_selection_overlay(self):
-        if self._marquee_state == "idle":
+        if self._sel_mask is None and self._sel_pixels is None:
             return
         self._draw_floating_selection()
         self._draw_marching_ants()
 
     def _draw_floating_selection(self):
-        if self._sel_pixels is None:
+        if self._sel_pixels is None or self._sel_rel_mask is None:
             return
         zoom = self.renderer.zoom
-        sel_h, sel_w = self._sel_pixels.shape[:2]
-        surf = pygame.surfarray.make_surface(self._sel_pixels.swapaxes(0, 1))
-        scaled = pygame.transform.scale(surf, (sel_w * zoom, sel_h * zoom))
+        h, w = self._sel_pixels.shape[:2]
+
+        scaled_px   = np.repeat(np.repeat(self._sel_pixels,   zoom, axis=0), zoom, axis=1)
+        scaled_mask = np.repeat(np.repeat(self._sel_rel_mask, zoom, axis=0), zoom, axis=1)
+
+        surf = pygame.Surface((w * zoom, h * zoom), pygame.SRCALPHA)
+        pygame.surfarray.blit_array(surf, scaled_px.swapaxes(0, 1))
+        alpha = pygame.surfarray.pixels_alpha(surf)
+        alpha[:] = np.where(scaled_mask.T, 255, 0)
+        del alpha
+
         blit_x = self.canvas_x + self._sel_c1 * zoom
         blit_y = self.canvas_y + self._sel_r1 * zoom
         canvas_rect = pygame.Rect(self.canvas_x, self.canvas_y,
-                                   self.renderer.display_width, self.renderer.display_height)
-        sel_rect = pygame.Rect(blit_x, blit_y, sel_w * zoom, sel_h * zoom)
+                                  self.renderer.display_width, self.renderer.display_height)
+        sel_rect = pygame.Rect(blit_x, blit_y, w * zoom, h * zoom)
         clip = canvas_rect.clip(sel_rect)
         if clip.width > 0 and clip.height > 0:
-            self.screen.blit(scaled, clip, (clip.x - blit_x, clip.y - blit_y,
-                                             clip.width, clip.height))
+            self.screen.blit(surf, clip, (clip.x - blit_x, clip.y - blit_y,
+                                          clip.width, clip.height))
 
     def _draw_marching_ants(self):
-        zoom = self.renderer.zoom
-        # Screen coords of selection boundary
-        x1 = self.canvas_x + self._sel_c1 * zoom
-        y1 = self.canvas_y + self._sel_r1 * zoom
-        x2 = self.canvas_x + (self._sel_c2 + 1) * zoom
-        y2 = self.canvas_y + (self._sel_r2 + 1) * zoom
-        # Clamp to canvas display so loops don't run off to infinity when moving off-canvas
-        cx1 = self.canvas_x
-        cy1 = self.canvas_y
-        cx2 = self.canvas_x + self.renderer.display_width
-        cy2 = self.canvas_y + self.renderer.display_height
-        x1 = max(cx1, x1);  y1 = max(cy1, y1)
-        x2 = min(cx2, x2);  y2 = min(cy2, y2)
-        if x2 <= x1 or y2 <= y1:
+        zoom  = self.renderer.zoom
+        DASH  = 8
+        offset = int(pygame.time.get_ticks() // 80) % (2 * DASH)
+        dash_color = (100, 255, 100) if self._sel_copy else (255, 255, 255)
+
+        if self._marquee_state == "moving" and self._sel_rel_mask is not None:
+            mask = self._sel_rel_mask
+            r_off, c_off = self._sel_r1, self._sel_c1
+        elif self._sel_mask is not None:
+            mask = self._sel_mask
+            r_off, c_off = 0, 0
+        else:
             return
 
-        # Solid black outline drawn first so dashes appear on top
-        pygame.draw.rect(self.screen, (0, 0, 0), (x1, y1, x2 - x1, y2 - y1), 2)
+        above    = np.zeros_like(mask); above[1:]      = mask[:-1]
+        below    = np.zeros_like(mask); below[:-1]     = mask[1:]
+        left_of  = np.zeros_like(mask); left_of[:, 1:] = mask[:, :-1]
+        right_of = np.zeros_like(mask); right_of[:, :-1] = mask[:, 1:]
 
-        DASH = 8
-        offset = (pygame.time.get_ticks() // 80) % (2 * DASH)
+        top_edge    = mask & ~above
+        bottom_edge = mask & ~below
+        left_edge   = mask & ~left_of
+        right_edge  = mask & ~right_of
 
-        def draw_h_dashes(y, xa, xb):
+        cx1 = self.canvas_x;  cy1 = self.canvas_y
+        cx2 = cx1 + self.renderer.display_width
+        cy2 = cy1 + self.renderer.display_height
+
+        def h_seg(y, xa, xb):
+            xa = max(cx1, xa); xb = min(cx2, xb)
+            if xa >= xb or not (cy1 <= y <= cy2):
+                return
+            pygame.draw.line(self.screen, (0, 0, 0), (xa, y), (xb - 1, y), 2)
             x = xa
             while x < xb:
-                phase = (x - xa + offset) % (2 * DASH)
-                remaining = DASH - phase % DASH
-                end = min(xb, x + remaining)
+                phase = (x + offset) % (2 * DASH)
+                rem = DASH - phase % DASH
+                end = min(xb, x + rem)
                 if phase < DASH:
-                    pygame.draw.line(self.screen, (255, 255, 255), (x, y), (end - 1, y), 1)
-                x += remaining
+                    pygame.draw.line(self.screen, dash_color, (x, y), (end - 1, y), 1)
+                x += rem
 
-        def draw_v_dashes(x, ya, yb):
+        def v_seg(x, ya, yb):
+            ya = max(cy1, ya); yb = min(cy2, yb)
+            if ya >= yb or not (cx1 <= x <= cx2):
+                return
+            pygame.draw.line(self.screen, (0, 0, 0), (x, ya), (x, yb - 1), 2)
             y = ya
             while y < yb:
-                phase = (y - ya + offset) % (2 * DASH)
-                remaining = DASH - phase % DASH
-                end = min(yb, y + remaining)
+                phase = (y + offset) % (2 * DASH)
+                rem = DASH - phase % DASH
+                end = min(yb, y + rem)
                 if phase < DASH:
-                    pygame.draw.line(self.screen, (255, 255, 255), (x, y), (x, end - 1), 1)
-                y += remaining
+                    pygame.draw.line(self.screen, dash_color, (x, y), (x, end - 1), 1)
+                y += rem
 
-        draw_h_dashes(y1,     x1, x2 - 1)
-        draw_h_dashes(y2 - 1, x1, x2 - 1)
-        draw_v_dashes(x1,     y1, y2 - 1)
-        draw_v_dashes(x2 - 1, y1, y2 - 1)
+        for r, c in zip(*np.where(top_edge)):
+            x0 = self.canvas_x + (int(c) + c_off) * zoom
+            y0 = self.canvas_y + (int(r) + r_off) * zoom
+            h_seg(y0, x0, x0 + zoom)
+
+        for r, c in zip(*np.where(bottom_edge)):
+            x0 = self.canvas_x + (int(c) + c_off) * zoom
+            y0 = self.canvas_y + (int(r) + r_off) * zoom
+            h_seg(y0 + zoom, x0, x0 + zoom)
+
+        for r, c in zip(*np.where(left_edge)):
+            x0 = self.canvas_x + (int(c) + c_off) * zoom
+            y0 = self.canvas_y + (int(r) + r_off) * zoom
+            v_seg(x0, y0, y0 + zoom)
+
+        for r, c in zip(*np.where(right_edge)):
+            x0 = self.canvas_x + (int(c) + c_off) * zoom
+            y0 = self.canvas_y + (int(r) + r_off) * zoom
+            v_seg(x0 + zoom, y0, y0 + zoom)
 
     def _draw_brush_cursor(self):
+        # Marquee tool: show selection-brush outline while painting/removing/idle
+        if self.panel.tool == "marquee" and self._marquee_state in ("idle", "drawing", "removing", "selected"):
+            mouse_pos = pygame.mouse.get_pos()
+            if self.renderer.is_on_canvas(*mouse_pos, self.canvas_x, self.canvas_y):
+                # In "selected" state only show brush outline when NOT hovering the selection
+                if self._marquee_state == "selected":
+                    row, col = self.renderer.screen_to_canvas(*mouse_pos, self.canvas_x, self.canvas_y)
+                    if self._sel_contains(row, col):
+                        return  # sizeall cursor is shown instead
+                row, col = self.renderer.screen_to_canvas(*mouse_pos, self.canvas_x, self.canvas_y)
+                zoom   = self.renderer.zoom
+                radius = self.panel.get_brush_radius()
+                color  = (220, 50, 50) if self._marquee_state == "removing" else (0, 200, 255)
+                affected = {(row + dr, col + dc)
+                            for dr in range(-radius, radius + 1)
+                            for dc in range(-radius, radius + 1)
+                            if dr * dr + dc * dc <= radius * radius}
+                for (r, c) in affected:
+                    x0 = self.canvas_x + c * zoom
+                    y0 = self.canvas_y + r * zoom
+                    for (nr, nc), (ex0, ey0, ex1, ey1) in [
+                        ((r - 1, c), (x0,          y0,          x0 + zoom - 1, y0)),
+                        ((r + 1, c), (x0,          y0 + zoom - 1, x0 + zoom - 1, y0 + zoom - 1)),
+                        ((r, c - 1), (x0,          y0,          x0,          y0 + zoom - 1)),
+                        ((r, c + 1), (x0 + zoom - 1, y0,        x0 + zoom - 1, y0 + zoom - 1)),
+                    ]:
+                        if (nr, nc) not in affected:
+                            pygame.draw.line(self.screen, color, (ex0, ey0), (ex1, ey1), 1)
+            return
+
         if self.panel.tool not in ("brush", "erase", "pick"):
             return
         mouse_pos = pygame.mouse.get_pos()
@@ -430,12 +669,11 @@ class PixelArtApp:
             cx = self.canvas_x + col * zoom + zoom // 2
             cy = self.canvas_y + row * zoom + zoom // 2
             arm = max(8, zoom)
-            pygame.draw.line(self.screen, (0, 0, 0),   (cx - arm, cy), (cx + arm, cy), 2)
-            pygame.draw.line(self.screen, (0, 0, 0),   (cx, cy - arm), (cx, cy + arm), 2)
-            pygame.draw.line(self.screen, (255, 255, 255), (cx - arm + 1, cy), (cx + arm - 1, cy), 1)
-            pygame.draw.line(self.screen, (255, 255, 255), (cx, cy - arm + 1), (cx, cy + arm - 1), 1)
+            pygame.draw.line(self.screen, (0, 0, 0),        (cx - arm, cy),     (cx + arm, cy),     2)
+            pygame.draw.line(self.screen, (0, 0, 0),        (cx, cy - arm),     (cx, cy + arm),     2)
+            pygame.draw.line(self.screen, (255, 255, 255),  (cx - arm + 1, cy), (cx + arm - 1, cy), 1)
+            pygame.draw.line(self.screen, (255, 255, 255),  (cx, cy - arm + 1), (cx, cy + arm - 1), 1)
             return
-
 
         row, col = self.renderer.screen_to_canvas(*mouse_pos, self.canvas_x, self.canvas_y)
         zoom = self.renderer.zoom
@@ -464,6 +702,23 @@ class PixelArtApp:
             pygame.draw.line(self.screen, (0, 0, 0), p1, p2, 1)
 
     def _draw_status_bar(self):
-        text = f"Zoom: {self.renderer.zoom}x  Tool: {self.panel.tool}  Ctrl+S = PNG  Ctrl+Shift+S = .bin  Ctrl+O = load  E = pick  scroll = zoom"
+        sel_active = self._sel_mask is not None or self._sel_pixels is not None
+        if self.panel.tool == "marquee":
+            if self._marquee_state == "idle":
+                hint = "LClick=paint selection  RClick=erase selection  Esc=deselect"
+            elif self._marquee_state == "drawing":
+                hint = "painting selection...  RClick=erase  Esc=deselect"
+            elif self._marquee_state == "removing":
+                hint = "erasing selection...  LClick=add  Esc=deselect"
+            elif self._marquee_state == "selected":
+                hint = "LClick inside=move  Ctrl+drag=copy  LClick outside=add  RClick=erase  Del=delete  Esc=deselect"
+            else:
+                mode = "COPYING" if self._sel_copy else "MOVING"
+                hint = f"{mode} — release to place"
+            text = f"Zoom: {self.renderer.zoom}x  [Select] {hint}"
+        else:
+            constraint = "  [painting within selection]" if sel_active else ""
+            text = (f"Zoom: {self.renderer.zoom}x  Tool: {self.panel.tool}{constraint}  "
+                    f"Ctrl+S=PNG  Ctrl+Shift+S=.bin  Ctrl+O=load  E=pick  scroll=zoom  Esc=deselect")
         surf = self.fonts.small_font.render(text, True, (220, 220, 220))
         self.screen.blit(surf, (PANEL_WIDTH + 8, 6))
