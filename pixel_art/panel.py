@@ -1,0 +1,170 @@
+import pygame
+from ui.widgets.label import Label
+from ui.widgets.button import Button
+from ui.widgets.slider import Slider
+from ui.widgets.colour_preview import ColourPreview
+from ui.widgets.line_divider import LineDivider
+from pixel_art.swatch import PaletteSwatch
+from utils.colour_utils import hsv2rgb, rgb2hsv
+
+WIDTH = 250
+SWATCHES_PER_ROW = 8
+
+# (h 0-360, s 0-1, v 0-1)
+PALETTE = [
+    # Neutrals
+    (0, 0.0, 0.0),   (0, 0.0, 0.2),   (0, 0.0, 0.4),   (0, 0.0, 0.55),
+    (0, 0.0, 0.7),   (0, 0.0, 0.85),  (0, 0.0, 1.0),   (30, 0.35, 0.75),
+    # Reds & oranges
+    (0, 1.0, 0.6),   (0, 1.0, 1.0),   (10, 1.0, 1.0),  (20, 1.0, 1.0),
+    (30, 1.0, 1.0),  (40, 1.0, 1.0),  (55, 1.0, 1.0),  (30, 0.65, 0.4),
+    # Greens
+    (80, 0.9, 0.7),  (100, 1.0, 0.5), (120, 0.9, 0.7), (120, 0.7, 1.0),
+    (145, 0.8, 0.7), (160, 0.8, 0.8), (170, 0.7, 0.9), (180, 0.9, 0.8),
+    # Blues & purples
+    (195, 0.7, 1.0), (210, 0.8, 1.0), (225, 0.9, 0.9), (240, 1.0, 0.8),
+    (255, 0.9, 0.8), (270, 0.8, 0.7), (300, 0.9, 0.8), (330, 0.7, 1.0),
+]
+
+
+class PalettePanel:
+    """Left sidebar for the pixel art app."""
+
+    def __init__(self, fonts, screen_height):
+        self.fonts = fonts
+        self.screen_height = screen_height
+        self.component_list = []
+        self.tool = "brush"
+        self._build()
+
+    def _build(self):
+        self.hue_slider = Slider(self.fonts.small_font, 0, 360, WIDTH - 120, default_value=0, top_padding=2)
+        self.sat_slider = Slider(self.fonts.small_font, 0, 100, WIDTH - 120, default_value=100, top_padding=2)
+        self.val_slider = Slider(self.fonts.small_font, 0, 100, WIDTH - 120, default_value=0, top_padding=2)
+
+        self.colour_preview = ColourPreview(50, 50, self.hue_slider, self.sat_slider, self.val_slider)
+
+        self.brush_btn = Button(80, 22, lambda: self._set_tool("brush"),   "Brush",  self.fonts.small_font)
+        self.fill_btn  = Button(55, 22, lambda: self._set_tool("fill"),    "Fill",   self.fonts.small_font, left_padding=3)
+        self.erase_btn = Button(80, 22, lambda: self._set_tool("erase"),   "Erase",  self.fonts.small_font, left_padding=3)
+        self.pick_btn  = Button(108, 22, lambda: self._set_tool("pick"),   "Pick",   self.fonts.small_font)
+        self.sel_btn   = Button(110, 22, lambda: self._set_tool("marquee"),"Select", self.fonts.small_font, left_padding=3)
+        self.brush_btn.focused = True
+
+        self.brush_size_slider = Slider(self.fonts.small_font, 1, 15, WIDTH - 120, default_value=1, top_padding=2)
+
+        self.palette_rows = []
+        for row_start in range(0, len(PALETTE), SWATCHES_PER_ROW):
+            row = []
+            for h, s, v in PALETTE[row_start:row_start + SWATCHES_PER_ROW]:
+                swatch = PaletteSwatch(
+                    h, s, v,
+                    action=lambda _h=h, _s=s, _v=v: self._pick_swatch(_h, _s, _v),
+                )
+                row.append(swatch)
+            self.palette_rows.append(row)
+
+        self.add_colour_btn = Button(230, 22, self._save_color_to_palette, "+ Add Color to Palette", self.fonts.small_font, left_padding=5)
+        self.clear_btn      = Button(105, 25, lambda: None, "Clear",    self.fonts.small_font)
+        self.save_btn       = Button(110, 25, lambda: None, "Save PNG", self.fonts.small_font, left_padding=3)
+        self.save_bin_btn   = Button(105, 25, lambda: None, "Save .bin", self.fonts.small_font)
+        self.load_bin_btn   = Button(110, 25, lambda: None, "Load .bin", self.fonts.small_font, left_padding=3)
+
+        self._rebuild_component_list()
+
+    def _rebuild_component_list(self):
+        self.component_list = [
+            Label("Pixel Art", self.fonts.header),
+            LineDivider(WIDTH, top_padding=4, bottom_padding=4),
+            self.colour_preview,
+            Label("Hue:",        self.fonts.small_font, top_padding=2),
+            self.hue_slider,
+            Label("Sat:",        self.fonts.small_font, top_padding=2),
+            self.sat_slider,
+            Label("Val:",        self.fonts.small_font, top_padding=2),
+            self.val_slider,
+            LineDivider(WIDTH, top_padding=5, bottom_padding=5),
+            Label("Tool:", self.fonts.small_font),
+            [self.brush_btn, self.fill_btn, self.erase_btn],
+            [self.pick_btn, self.sel_btn],
+            Label("Brush Size:", self.fonts.small_font, top_padding=4),
+            self.brush_size_slider,
+            LineDivider(WIDTH, top_padding=5, bottom_padding=5),
+            Label("Palette:", self.fonts.small_font),
+            self.add_colour_btn,
+        ]
+        self.component_list.extend(self.palette_rows)
+        self.component_list.append(LineDivider(WIDTH, top_padding=6, bottom_padding=6))
+        self.component_list.append([self.clear_btn, self.save_btn])
+        self.component_list.append([self.save_bin_btn, self.load_bin_btn])
+
+    def _set_tool(self, tool):
+        self.tool = tool
+        self.brush_btn.focused = (tool == "brush")
+        self.fill_btn.focused  = (tool == "fill")
+        self.erase_btn.focused = (tool == "erase")
+        self.pick_btn.focused  = (tool == "pick")
+        self.sel_btn.focused   = (tool == "marquee")
+
+    def _pick_swatch(self, h, s, v):
+        self.hue_slider.value = int(round(h))
+        self.sat_slider.value = int(round(s * 100))
+        self.val_slider.value = int(round(v * 100))
+
+    def _save_color_to_palette(self):
+        h = self.hue_slider.value
+        s = self.sat_slider.value / 100.0
+        v = self.val_slider.value / 100.0
+        swatch = PaletteSwatch(
+            h, s, v,
+            action=lambda _h=h, _s=s, _v=v: self._pick_swatch(_h, _s, _v),
+        )
+        if self.palette_rows and len(self.palette_rows[-1]) < SWATCHES_PER_ROW:
+            self.palette_rows[-1].append(swatch)
+        else:
+            self.palette_rows.append([swatch])
+        self._rebuild_component_list()
+
+    def pick_colour(self, r, g, b):
+        h, s, v = rgb2hsv(r, g, b)
+        self.hue_slider.value = h
+        self.sat_slider.value = s
+        self.val_slider.value = v
+
+    def get_current_rgb(self):
+        h = self.hue_slider.value
+        s = self.sat_slider.value / 100.0
+        v = self.val_slider.value / 100.0
+        return hsv2rgb(h, s, v)
+
+    def get_brush_radius(self):
+        return self.brush_size_slider.value - 1
+
+    def get_clicked_component(self, event_pos):
+        for component in self.component_list:
+            if isinstance(component, list):
+                for sub in component:
+                    if hasattr(sub, "collide_with") and sub.collide_with(event_pos):
+                        return sub
+            elif hasattr(component, "collide_with") and component.collide_with(event_pos):
+                return component
+        return None
+
+    def is_on_panel(self, pos):
+        return 0 <= pos[0] < WIDTH
+
+    def draw(self, screen):
+        pygame.draw.rect(screen, (220, 220, 220), (0, 0, WIDTH, self.screen_height))
+        pygame.draw.rect(screen, (80, 80, 80),    (0, 0, WIDTH, self.screen_height), 3)
+
+        y_offset = 10
+        for component in self.component_list:
+            if isinstance(component, list):
+                x_offset = 0
+                for sub in component:
+                    sub.draw(screen, sub.left_padding + x_offset, y_offset)
+                    x_offset += sub.width
+                y_offset += component[0].height
+            else:
+                component.draw(screen, component.left_padding, y_offset)
+                y_offset += component.height
