@@ -35,9 +35,15 @@ class PalettePanel:
         self.screen_height = screen_height
         self.component_list = []
         self.tool = "brush"
-        self._active_swatch = None
-        self._active_swatch_rgb = None
+        self._active_swatch = None          # focused default-palette swatch
+        self._active_canvas_colour = None   # (r,g,b) of focused canvas-colours swatch
+        self._active_canvas_swatch = None   # reference to that swatch widget
+        self._active_canvas_slot_id = None   # slot id of focused canvas-colours swatch
+        self._hovered_canvas_slot_id = None  # slot id under mouse cursor
         self.on_palette_colour_changed = None
+        self.on_canvas_colour_selected = None
+        self._canvas_slot_data = []
+        self.canvas_colour_rows = []
         self._build()
 
     def _build(self):
@@ -94,9 +100,15 @@ class PalettePanel:
             Label("Brush Size:", self.fonts.small_font, top_padding=4),
             self.brush_size_slider,
             LineDivider(WIDTH, top_padding=5, bottom_padding=5),
-            Label("Palette:", self.fonts.small_font),
-            self.add_colour_btn,
+            Label("Canvas Colors:", self.fonts.small_font),
         ]
+        if self.canvas_colour_rows:
+            self.component_list.extend(self.canvas_colour_rows)
+        else:
+            self.component_list.append(Label("(none yet)", self.fonts.small_font))
+        self.component_list.append(LineDivider(WIDTH, top_padding=5, bottom_padding=5))
+        self.component_list.append(Label("Palette:", self.fonts.small_font))
+        self.component_list.append(self.add_colour_btn)
         self.component_list.extend(self.palette_rows)
         self.component_list.append(LineDivider(WIDTH, top_padding=6, bottom_padding=6))
         self.component_list.append([self.clear_btn, self.save_btn])
@@ -111,36 +123,45 @@ class PalettePanel:
         self.sel_btn.focused   = (tool == "marquee")
 
     def _pick_swatch(self, swatch):
+        # Clear canvas-colours mode
+        if self._active_canvas_swatch is not None:
+            self._active_canvas_swatch.focused = False
+            self._active_canvas_swatch = None
+        self._active_canvas_colour = None
+        self._active_canvas_slot_id = None
+        # Activate this default-palette swatch
         if self._active_swatch and self._active_swatch is not swatch:
             self._active_swatch.focused = False
         self._active_swatch = swatch
         swatch.focused = True
-        self._active_swatch_rgb = hsv2rgb(swatch.h, swatch.s, swatch.v)
         self.hue_slider.value = int(round(swatch.h))
         self.sat_slider.value = int(round(swatch.s * 100))
         self.val_slider.value = int(round(swatch.v * 100))
 
     def _on_slider_change(self, _):
-        if self._active_swatch is None:
+        # Only canvas-colours swatches drive live canvas updates
+        if self._active_canvas_colour is None:
             return
-        old_rgb = self._active_swatch_rgb
+        old_rgb = self._active_canvas_colour
         h = self.hue_slider.value
         s = self.sat_slider.value / 100.0
         v = self.val_slider.value / 100.0
         new_rgb = hsv2rgb(h, s, v)
         if new_rgb == old_rgb:
             return
-        self._active_swatch.h = h
-        self._active_swatch.s = s
-        self._active_swatch.v = v
-        self._active_swatch_rgb = new_rgb
+        self._active_canvas_colour = new_rgb
         if self.on_palette_colour_changed:
-            self.on_palette_colour_changed(self._active_swatch.swatch_id, new_rgb)
+            self.on_palette_colour_changed(old_rgb, new_rgb)
 
     def get_active_swatch_id(self):
         return self._active_swatch.swatch_id if self._active_swatch is not None else -1
 
     def handle_right_click(self, pos):
+        for row in self.canvas_colour_rows:
+            for swatch in row:
+                if swatch.collide_with(pos):
+                    self._duplicate_swatch(swatch)
+                    return True
         for row in self.palette_rows:
             for swatch in row:
                 if swatch.collide_with(pos):
@@ -168,6 +189,64 @@ class PalettePanel:
         else:
             self.palette_rows.append([swatch])
         self._rebuild_component_list()
+
+    def update_canvas_colours(self, slot_data):
+        """Refresh the canvas colours section from a list of (slot_id, (r, g, b)) pairs."""
+        if slot_data == self._canvas_slot_data:
+            return
+        self._canvas_slot_data = list(slot_data)
+        self._active_canvas_swatch = None  # old widget objects gone; restore ref below
+        self.canvas_colour_rows = []
+        for i in range(0, len(slot_data), SWATCHES_PER_ROW):
+            row = []
+            for slot_id, (r, g, b) in slot_data[i:i + SWATCHES_PER_ROW]:
+                h, s, v = rgb2hsv(r, g, b)
+                swatch = PaletteSwatch(h, s / 100.0, v / 100.0, action=None)
+                swatch.action = lambda sid=slot_id, cr=r, cg=g, cb=b, sw=swatch: self._pick_canvas_colour(sid, cr, cg, cb, sw)
+                if self._active_canvas_slot_id == slot_id:
+                    self._active_canvas_colour = (r, g, b)
+                    swatch.focused = True
+                    self._active_canvas_swatch = swatch
+                row.append(swatch)
+            self.canvas_colour_rows.append(row)
+        self._rebuild_component_list()
+
+    def select_canvas_colour_by_rgb(self, r, g, b):
+        """Select the first canvas colour swatch matching (r, g, b), if any."""
+        flat_swatches = [sw for row in self.canvas_colour_rows for sw in row]
+        for (_, rgb), swatch in zip(self._canvas_slot_data, flat_swatches):
+            if rgb == (r, g, b):
+                swatch.action()
+                return
+
+    def _pick_canvas_colour(self, slot_id, r, g, b, swatch):
+        # Clear default-palette mode
+        if self._active_swatch is not None:
+            self._active_swatch.focused = False
+            self._active_swatch = None
+        # Clear previous canvas-colours swatch
+        if self._active_canvas_swatch is not None:
+            self._active_canvas_swatch.focused = False
+        self._active_canvas_colour = (r, g, b)
+        self._active_canvas_slot_id = slot_id
+        self._active_canvas_swatch = swatch
+        swatch.focused = True
+        self.pick_colour(r, g, b)
+        if self.on_canvas_colour_selected:
+            self.on_canvas_colour_selected(slot_id, r, g, b)
+
+    def update_hover(self, mouse_pos):
+        """Update hovered canvas colour slot id using last-drawn swatch rects."""
+        hovered = None
+        flat_swatches = [sw for row in self.canvas_colour_rows for sw in row]
+        for (slot_id, _), swatch in zip(self._canvas_slot_data, flat_swatches):
+            if swatch.collide_with(mouse_pos):
+                hovered = slot_id
+                break
+        self._hovered_canvas_slot_id = hovered
+
+    def get_hovered_canvas_slot_id(self):
+        return self._hovered_canvas_slot_id
 
     def pick_colour(self, r, g, b):
         h, s, v = rgb2hsv(r, g, b)

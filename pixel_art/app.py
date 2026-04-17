@@ -33,8 +33,13 @@ class PixelArtApp:
         self.panel.save_bin_btn.action = self._save_canvas_binary
         self.panel.load_bin_btn.action = self._load_canvas_binary
         self.panel.on_palette_colour_changed = self._replace_canvas_colour
+        self.panel.on_canvas_colour_selected = self._on_canvas_colour_selected
 
         self._recalc_canvas_pos()
+
+        self._canvas_slots = []   # [{'id': int, 'rgb': tuple, 'mask': np.ndarray}, ...]
+        self._next_slot_id = 0
+        self._active_slot_id = None
 
         self._painting = False
         self._erasing  = False
@@ -228,6 +233,7 @@ class PixelArtApp:
             return
         r, g, b = (int(v) for v in self.canvas.pixels[row, col])
         self.panel.pick_colour(r, g, b)
+        self.panel.select_canvas_colour_by_rgb(r, g, b)
         self.panel._set_tool("brush")
 
     # ------------------------------------------------------------------
@@ -451,14 +457,24 @@ class PixelArtApp:
         self._sel_copy  = False
         self._marquee_state = "idle"
 
-    def _replace_canvas_colour(self, swatch_id, new_rgb):
-        mask = self.canvas.swatch_ids == swatch_id
+    def _on_canvas_colour_selected(self, slot_id, r, g, b):
+        self._active_slot_id = slot_id
+
+    def _replace_canvas_colour(self, old_rgb, new_rgb):
+        old = np.array(old_rgb, dtype=np.uint8)
+        colour_match = np.all(self.canvas.pixels == old, axis=-1)
+        active_slot = next((s for s in self._canvas_slots if s['id'] == self._active_slot_id), None)
+        mask = (active_slot['mask'] & colour_match) if active_slot is not None else colour_match
         if mask.any():
             self.canvas.pixels[mask] = new_rgb
+            if active_slot is not None:
+                active_slot['rgb'] = new_rgb
             self.renderer.mark_dirty()
 
     def _clear_canvas(self):
         self.canvas.clear()
+        self._canvas_slots = []
+        self._active_slot_id = None
         self.renderer.mark_dirty()
 
     def _save_canvas(self):
@@ -502,6 +518,8 @@ class PixelArtApp:
             return
         self.canvas.pixels[:] = pixels
         self.canvas.swatch_ids[:] = -1
+        self._canvas_slots = []
+        self._active_slot_id = None
         self.renderer.mark_dirty()
         print(f"Loaded: {path}")
 
@@ -522,14 +540,71 @@ class PixelArtApp:
     # Rendering
     # ------------------------------------------------------------------
 
+    def _update_canvas_palette(self):
+        white = np.array([255, 255, 255], dtype=np.uint8)
+
+        # Trim each slot's mask to only pixels still showing that slot's colour
+        for slot in self._canvas_slots:
+            colour_arr = np.array(slot['rgb'], dtype=np.uint8)
+            slot['mask'] &= np.all(self.canvas.pixels == colour_arr, axis=-1)
+
+        # Drop slots whose pixels have all been erased or painted over
+        self._canvas_slots = [s for s in self._canvas_slots if s['mask'].any()]
+
+        # Find non-white pixels not yet belonging to any slot
+        covered = np.zeros((self.canvas.rows, self.canvas.cols), dtype=bool)
+        for slot in self._canvas_slots:
+            covered |= slot['mask']
+        non_white = ~np.all(self.canvas.pixels == white, axis=-1)
+        uncovered = non_white & ~covered
+
+        # Assign uncovered pixels to existing same-colour slots or create new ones
+        if uncovered.any():
+            for colour in np.unique(self.canvas.pixels[uncovered].reshape(-1, 3), axis=0):
+                colour_tuple = tuple(map(int, colour))
+                colour_arr = colour.astype(np.uint8)
+                new_pixels = uncovered & np.all(self.canvas.pixels == colour_arr, axis=-1)
+                existing = next((s for s in self._canvas_slots if s['rgb'] == colour_tuple), None)
+                if existing is not None:
+                    existing['mask'] |= new_pixels
+                else:
+                    self._canvas_slots.append({
+                        'id':   self._next_slot_id,
+                        'rgb':  colour_tuple,
+                        'mask': new_pixels,
+                    })
+                    self._next_slot_id += 1
+
+        self.panel.update_canvas_colours([(s['id'], s['rgb']) for s in self._canvas_slots])
+
     def _render(self):
+        self._update_canvas_palette()
         self.screen.fill(BG_COLOR)
         self.renderer.render(self.screen, self.canvas_x, self.canvas_y)
         self._draw_selection_overlay()
+        self.panel.update_hover(pygame.mouse.get_pos())
+        self._draw_canvas_colour_highlight()
         self._draw_brush_cursor()
         self.panel.draw(self.screen)
         self._draw_status_bar()
         self._update_cursor()
+
+    def _draw_canvas_colour_highlight(self):
+        slot_id = self.panel.get_hovered_canvas_slot_id()
+        if slot_id is None:
+            return
+        slot = next((s for s in self._canvas_slots if s['id'] == slot_id), None)
+        if slot is None or not slot['mask'].any():
+            return
+        zoom = self.renderer.zoom
+        scaled = np.repeat(np.repeat(slot['mask'], zoom, axis=0), zoom, axis=1)
+        w, h = self.renderer.display_width, self.renderer.display_height
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        surf.fill((255, 255, 255, 100))
+        alpha = pygame.surfarray.pixels_alpha(surf)
+        alpha[:] = np.where(scaled.T, 100, 0)
+        del alpha
+        self.screen.blit(surf, (self.canvas_x, self.canvas_y))
 
     def _update_cursor(self):
         if self._marquee_state == "moving":
