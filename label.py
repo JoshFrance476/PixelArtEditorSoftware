@@ -1,4 +1,4 @@
-from ui.text_utils import wrap_text
+from text_utils import wrap_text
 from config import SIDEBAR_WIDTH
 
 

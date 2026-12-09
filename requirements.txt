@@ -1,0 +1,5 @@
+pygame>=2.1
+numpy>=1.21
+
+# Only needed to build the .exe (see main.py for the command):
+# pyinstaller>=6.0

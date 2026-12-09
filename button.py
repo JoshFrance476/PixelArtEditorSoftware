@@ -1,5 +1,5 @@
 import pygame
-from ui.text_utils import wrap_text
+from text_utils import wrap_text
 
 
 class Button:

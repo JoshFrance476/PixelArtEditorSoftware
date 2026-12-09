@@ -2,7 +2,8 @@ import pygame
 
 
 class Slider:
-    def __init__(self, font, min_val, max_val, bar_width, default_value=-1, left_padding=5, top_padding=0):
+    def __init__(self, font, min_val, max_val, bar_width, default_value=-1, left_padding=5, top_padding=0,
+                 formatter=str):
         self.min = min_val
         self.max = max_val
         self.bar_width = bar_width
@@ -12,6 +13,7 @@ class Slider:
         self.top_padding = top_padding
         self.font = font
         self.bar_x_offset = 60
+        self.formatter = formatter   # how numbers are shown, e.g. 35 -> "0.35"
 
         if default_value >= min_val and default_value <= max_val:
             self.value = default_value
@@ -35,13 +37,13 @@ class Slider:
         pygame.draw.rect(screen, (0, 0, 0), self.bar_rect, 2)
         pygame.draw.rect(screen, (0, 0, 0), self.pin_rect)
 
-        value_text = self.font.render(str(self.value), True, (30, 30, 30))
+        value_text = self.font.render(self.formatter(self.value), True, (30, 30, 30))
         screen.blit(value_text, (x + self.left_padding, y + self.top_padding - 3))
 
-        min_text = self.font.render(str(self.min), True, (30, 30, 30))
+        min_text = self.font.render(self.formatter(self.min), True, (30, 30, 30))
         screen.blit(min_text, (x + self.left_padding + self.bar_x_offset - 20, y + self.top_padding - 3))
 
-        max_text = self.font.render(str(self.max), True, (30, 30, 30))
+        max_text = self.font.render(self.formatter(self.max), True, (30, 30, 30))
         screen.blit(max_text, (x + self.left_padding + self.bar_width + self.bar_x_offset + 10, y + self.top_padding - 3))
 
     def collide_with(self, mouse_pos):

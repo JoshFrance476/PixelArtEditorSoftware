@@ -1,13 +1,18 @@
 import pygame
-from ui.widgets.label import Label
-from ui.widgets.button import Button
-from ui.widgets.slider import Slider
-from ui.widgets.colour_preview import ColourPreview
-from ui.widgets.line_divider import LineDivider
-from pixel_art.swatch import PaletteSwatch
-from utils.colour_utils import hsv2rgb, rgb2hsv
+from label import Label
+from button import Button
+from slider import Slider
+from colour_preview import ColourPreview
+from line_divider import LineDivider
+from swatch import PaletteSwatch
+from brush_swatch import BrushSwatch
+from brushes import PRESETS
+from colour_utils import hsv2rgb, rgb2hsv
 
 WIDTH = 250
+SCROLL_STEP = 40        # px per mouse-wheel notch
+SCROLLBAR_X = 241       # sits in the gap right of the 8-wide swatch rows
+SCROLLBAR_W = 6
 SWATCHES_PER_ROW = 8
 
 # (h 0-360, s 0-1, v 0-1)
@@ -44,6 +49,16 @@ class PalettePanel:
         self.on_canvas_colour_selected = None
         self._canvas_slot_data = []
         self.canvas_colour_rows = []
+        # Brush shapes: presets plus custom ones (the app supplies those via set_brushes)
+        self.brushes = list(PRESETS)
+        self.selected_brush = PRESETS[0]
+        self.brush_rows = []
+        self.on_new_brush = None     # () -> None, "+ New Brush" clicked
+        self.on_edit_brush = None    # (brush) -> None, a brush right-clicked
+        # Scrolling, for when the panel is taller than the window
+        self.scroll_y = 0
+        self._content_h = 0
+        self._scroll_drag = None     # mouse-y offset into the thumb while dragging it
         self._build()
 
     def _build(self):
@@ -56,14 +71,31 @@ class PalettePanel:
 
         self.colour_preview = ColourPreview(50, 50, self.hue_slider, self.sat_slider, self.val_slider)
 
-        self.brush_btn = Button(80, 22, lambda: self._set_tool("brush"),   "Brush",  self.fonts.small_font)
-        self.fill_btn  = Button(55, 22, lambda: self._set_tool("fill"),    "Fill",   self.fonts.small_font, left_padding=3)
-        self.erase_btn = Button(80, 22, lambda: self._set_tool("erase"),   "Erase",  self.fonts.small_font, left_padding=3)
-        self.pick_btn  = Button(108, 22, lambda: self._set_tool("pick"),   "Pick",   self.fonts.small_font)
-        self.sel_btn   = Button(110, 22, lambda: self._set_tool("marquee"),"Select", self.fonts.small_font, left_padding=3)
-        self.brush_btn.focused = True
+        f = self.fonts.small_font
+        # (tool, label, width) — two rows so the sidebar stays the same height
+        tool_rows = [
+            [("brush", "Brush", 60), ("fill", "Fill", 50), ("erase", "Erase", 60), ("pick", "Pick", 55)],
+            [("marquee", "Select", 66), ("rect", "Rect", 52), ("line", "Line", 50), ("curve", "Curve", 58)],
+        ]
+        self.tool_buttons = {}
+        self.tool_button_rows = []
+        for row in tool_rows:
+            buttons = []
+            for tool, label, width in row:
+                btn = Button(width, 22, lambda t=tool: self._set_tool(t), label, f)
+                self.tool_buttons[tool] = btn
+                buttons.append(btn)
+            self.tool_button_rows.append(buttons)
+        self.tool_buttons["brush"].focused = True
 
         self.brush_size_slider = Slider(self.fonts.small_font, 1, 15, WIDTH - 120, default_value=1, top_padding=2)
+        self.new_brush_btn = Button(230, 22, lambda: self.on_new_brush and self.on_new_brush(),
+                                    "+ New Brush", self.fonts.small_font, left_padding=5)
+        self._build_brush_rows()
+        # Texture (brush, lines and fill). Stored as 0-100 (sliders are whole
+        # numbers), shown and used as 0-1
+        self.texture_slider = Slider(self.fonts.small_font, 0, 100, WIDTH - 120, default_value=0, top_padding=2,
+                                     formatter=lambda v: f"{v / 100:g}")
 
         self.palette_rows = []
         for row_start in range(0, len(PALETTE), SWATCHES_PER_ROW):
@@ -75,10 +107,11 @@ class PalettePanel:
             self.palette_rows.append(row)
 
         self.add_colour_btn = Button(230, 22, self._save_color_to_palette, "+ Add Color to Palette", self.fonts.small_font, left_padding=5)
-        self.clear_btn      = Button(105, 25, lambda: None, "Clear",    self.fonts.small_font)
-        self.save_btn       = Button(110, 25, lambda: None, "Save PNG", self.fonts.small_font, left_padding=3)
-        self.save_bin_btn   = Button(105, 25, lambda: None, "Save .bin", self.fonts.small_font)
-        self.load_bin_btn   = Button(110, 25, lambda: None, "Load .bin", self.fonts.small_font, left_padding=3)
+        # Project = editable .npz with all layers; Export = flattened PNG image
+        self.clear_btn      = Button(115, 25, lambda: None, "Clear",        self.fonts.small_font)
+        self.save_btn       = Button(115, 25, lambda: None, "Export PNG",   self.fonts.small_font, left_padding=3)
+        self.save_bin_btn   = Button(115, 25, lambda: None, "Save Project", self.fonts.small_font)
+        self.load_bin_btn   = Button(115, 25, lambda: None, "Open",         self.fonts.small_font, left_padding=3)
 
         self._rebuild_component_list()
 
@@ -95,10 +128,14 @@ class PalettePanel:
             self.val_slider,
             LineDivider(WIDTH, top_padding=5, bottom_padding=5),
             Label("Tool:", self.fonts.small_font),
-            [self.brush_btn, self.fill_btn, self.erase_btn],
-            [self.pick_btn, self.sel_btn],
+            *self.tool_button_rows,
             Label("Brush Size:", self.fonts.small_font, top_padding=4),
             self.brush_size_slider,
+            Label("Brush Shape:", self.fonts.small_font, top_padding=4),
+            *self.brush_rows,
+            self.new_brush_btn,
+            Label("Texture:", self.fonts.small_font, top_padding=4),
+            self.texture_slider,
             LineDivider(WIDTH, top_padding=5, bottom_padding=5),
             Label("Canvas Colors:", self.fonts.small_font),
         ]
@@ -116,11 +153,8 @@ class PalettePanel:
 
     def _set_tool(self, tool):
         self.tool = tool
-        self.brush_btn.focused = (tool == "brush")
-        self.fill_btn.focused  = (tool == "fill")
-        self.erase_btn.focused = (tool == "erase")
-        self.pick_btn.focused  = (tool == "pick")
-        self.sel_btn.focused   = (tool == "marquee")
+        for name, btn in self.tool_buttons.items():
+            btn.focused = (name == tool)
 
     def _pick_swatch(self, swatch):
         # Clear canvas-colours mode
@@ -156,7 +190,50 @@ class PalettePanel:
     def get_active_swatch_id(self):
         return self._active_swatch.swatch_id if self._active_swatch is not None else -1
 
+    # ------------------------------------------------------------------
+    # Brush shapes
+    # ------------------------------------------------------------------
+
+    def _build_brush_rows(self):
+        self.brush_rows = []
+        for start in range(0, len(self.brushes), SWATCHES_PER_ROW):
+            row = []
+            for brush in self.brushes[start:start + SWATCHES_PER_ROW]:
+                sw = BrushSwatch(brush, action=lambda b=brush: self.select_brush(b))
+                sw.focused = brush is self.selected_brush
+                row.append(sw)
+            self.brush_rows.append(row)
+
+    def set_brushes(self, brushes, selected=None):
+        """Replace the brush list (presets + custom), keeping or changing the selection."""
+        self.brushes = list(brushes)
+        if selected is not None:
+            self.selected_brush = selected
+        if self.selected_brush not in self.brushes:
+            self.selected_brush = self.brushes[0]
+        self._build_brush_rows()
+        self._rebuild_component_list()
+
+    def select_brush(self, brush):
+        self.selected_brush = brush
+        for row in self.brush_rows:
+            for sw in row:
+                sw.focused = sw.brush is brush
+
+    def get_brush(self):
+        return self.selected_brush
+
+    def get_brush_footprint(self):
+        """Cells the current brush covers (presets scale with Brush Size)."""
+        return self.selected_brush.footprint(self.get_brush_radius())
+
     def handle_right_click(self, pos):
+        for row in self.brush_rows:
+            for sw in row:
+                if sw.collide_with(pos):
+                    if self.on_edit_brush:
+                        self.on_edit_brush(sw.brush)
+                    return True
         for row in self.canvas_colour_rows:
             for swatch in row:
                 if swatch.collide_with(pos):
@@ -209,7 +286,17 @@ class PalettePanel:
                     self._active_canvas_swatch = swatch
                 row.append(swatch)
             self.canvas_colour_rows.append(row)
+        # The focused canvas colour no longer exists (painted over, or undone):
+        # drop it so slider moves don't recolour pixels with no slot behind them.
+        if self._active_canvas_swatch is None and self._active_canvas_slot_id is not None:
+            self._active_canvas_colour = None
+            self._active_canvas_slot_id = None
         self._rebuild_component_list()
+
+    def sync_sliders_to_active_canvas_colour(self):
+        """Move the HSV sliders to the focused canvas colour, if there is one."""
+        if self._active_canvas_colour is not None:
+            self.pick_colour(*self._active_canvas_colour)
 
     def select_canvas_colour_by_rgb(self, r, g, b):
         """Select the first canvas colour swatch matching (r, g, b), if any."""
@@ -260,6 +347,12 @@ class PalettePanel:
         v = self.val_slider.value / 100.0
         return hsv2rgb(h, s, v)
 
+    def get_texture(self):
+        """Colour variation for brush, lines and fill: 0 = block colour, 1 = very varied."""
+        return self.texture_slider.value / 100
+
+    get_fill_texture = get_texture
+
     def get_brush_radius(self):
         return self.brush_size_slider.value - 1
 
@@ -276,11 +369,78 @@ class PalettePanel:
     def is_on_panel(self, pos):
         return 0 <= pos[0] < WIDTH
 
+    # ------------------------------------------------------------------
+    # Scrolling
+    # ------------------------------------------------------------------
+
+    def _measure_content(self):
+        h = 10
+        for component in self.component_list:
+            h += component[0].height if isinstance(component, list) else component.height
+        return h + 10
+
+    @property
+    def max_scroll(self):
+        return max(0, self._content_h - self.screen_height)
+
+    def _clamp_scroll(self):
+        self.scroll_y = max(0, min(self.max_scroll, self.scroll_y))
+
+    def scroll(self, notches):
+        """Mouse wheel over the panel: positive = up."""
+        self.scroll_y -= notches * SCROLL_STEP
+        self._clamp_scroll()
+
+    def _thumb_rect(self):
+        """Scrollbar handle, or None when everything fits."""
+        if self.max_scroll <= 0:
+            return None
+        track = self.screen_height - 8
+        thumb_h = max(30, round(track * self.screen_height / self._content_h))
+        thumb_y = 4 + round((track - thumb_h) * self.scroll_y / self.max_scroll)
+        return pygame.Rect(SCROLLBAR_X, thumb_y, SCROLLBAR_W, thumb_h)
+
+    def start_scroll_drag(self, pos):
+        """Mouse down: grab the scrollbar if pos is on it. Clicking the track
+        jumps the handle there. Returns True if the scrollbar took the click."""
+        thumb = self._thumb_rect()
+        if thumb is None or not (SCROLLBAR_X - 2 <= pos[0] < SCROLLBAR_X + SCROLLBAR_W + 2):
+            return False
+        if not thumb.collidepoint(thumb.x, pos[1]):
+            self._scroll_to_thumb_y(pos[1] - thumb.height // 2, thumb.height)
+            thumb = self._thumb_rect()
+        self._scroll_drag = pos[1] - thumb.y
+        return True
+
+    @property
+    def dragging_scrollbar(self):
+        return self._scroll_drag is not None
+
+    def drag_scroll(self, pos):
+        thumb = self._thumb_rect()
+        if self._scroll_drag is not None and thumb is not None:
+            self._scroll_to_thumb_y(pos[1] - self._scroll_drag, thumb.height)
+
+    def stop_scroll_drag(self):
+        self._scroll_drag = None
+
+    def _scroll_to_thumb_y(self, thumb_y, thumb_h):
+        track = self.screen_height - 8
+        span = max(1, track - thumb_h)
+        self.scroll_y = round((thumb_y - 4) / span * self.max_scroll)
+        self._clamp_scroll()
+
     def draw(self, screen):
         pygame.draw.rect(screen, (220, 220, 220), (0, 0, WIDTH, self.screen_height))
-        pygame.draw.rect(screen, (80, 80, 80),    (0, 0, WIDTH, self.screen_height), 3)
 
-        y_offset = 10
+        # Content can change height (canvas colours come and go) and the window
+        # can be resized, so re-measure and keep the scroll in range every frame
+        self._content_h = self._measure_content()
+        self._clamp_scroll()
+
+        prev_clip = screen.get_clip()
+        screen.set_clip(pygame.Rect(0, 0, WIDTH, self.screen_height))
+        y_offset = 10 - self.scroll_y
         for component in self.component_list:
             if isinstance(component, list):
                 x_offset = 0
@@ -291,3 +451,11 @@ class PalettePanel:
             else:
                 component.draw(screen, component.left_padding, y_offset)
                 y_offset += component.height
+        screen.set_clip(prev_clip)
+
+        pygame.draw.rect(screen, (80, 80, 80), (0, 0, WIDTH, self.screen_height), 3)
+        thumb = self._thumb_rect()
+        if thumb is not None:
+            pygame.draw.rect(screen, (195, 195, 195), (SCROLLBAR_X, 4, SCROLLBAR_W, self.screen_height - 8))
+            colour = (90, 90, 90) if self._scroll_drag is not None else (130, 130, 130)
+            pygame.draw.rect(screen, colour, thumb, border_radius=3)

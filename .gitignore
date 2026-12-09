@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+.venv/
+venv/
+
+# PyInstaller build output (rebuild with the command in main.py)
+build/
+dist/
+*.spec
+
+# App output and runtime files
+pixel_art_output/
+pixel_art_crash.log
+brushes.json
+settings.json
+
+# Editors / IDEs
+.vscode/
+.idea/
+
+# OS clutter
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,5 +1,5 @@
 import pygame
-from utils.colour_utils import hsv2rgb
+from colour_utils import hsv2rgb
 
 
 class PaletteSwatch:
