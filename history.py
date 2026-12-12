@@ -203,17 +203,20 @@ def _same_tree(a, b):
 
 
 class DocSnap:
-    __slots__ = ("tree", "active", "selected_group", "size", "stash")
+    __slots__ = ("tree", "active", "selected_group", "size", "stash", "pivot")
 
-    def __init__(self, tree, active, selected_group, size, stash):
+    def __init__(self, tree, active, selected_group, size, stash, pivot=None):
+        # pivot: every layer's sprite pivot
         self.tree = tree                    # see tree_snapshot
         self.active = active                # Layer
         self.selected_group = selected_group
         self.size = size                    # (rows, cols)
         self.stash = stash                  # {layer: (LayerSnap, undo list, redo list)} or {}
+        self.pivot = pivot or {}            # {layer: (row, col) or None}
 
     def same(self, other):
-        if self.size != other.size or not _same_tree(self.tree, other.tree):
+        if (self.size != other.size or self.pivot != other.pivot
+                or not _same_tree(self.tree, other.tree)):
             return False
         for layer, (snap, _, _) in self.stash.items():
             theirs = other.stash.get(layer)

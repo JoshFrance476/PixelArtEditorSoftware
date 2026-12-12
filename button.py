@@ -47,4 +47,4 @@ class Button:
         self.action()
 
     def collide_with(self, mouse_pos):
-        return self.rect.collidepoint(mouse_pos)
+        return self.rect is not None and self.rect.collidepoint(mouse_pos)   # not drawn yet: no hit

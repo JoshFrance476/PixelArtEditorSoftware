@@ -2,6 +2,8 @@
 
 import os
 
+import paths
+
 PROJECT_TYPES = [("Pixel Art project", "*.npz")]
 OPEN_TYPES = [
     ("Images and projects", "*.png *.npz *.npy"),
@@ -42,11 +44,11 @@ def ask_save_project_path(initial_dir, initial_name):
     return path or None
 
 
-def ask_export_options(layer_name, has_selection, initial_dir, name_for):
+def ask_export_options(layer_name, has_selection, initial_dir, name_for, has_pivot=False):
     """Export PNG dialog. name_for(scope, selection_only) suggests a file name.
 
     Returns {"scope": "image"|"layer", "selection_only": bool,
-             "transparent": bool, "path": str}, or None if cancelled.
+             "transparent": bool, "sprite": bool, "path": str}, or None if cancelled.
     """
     import tkinter as tk
     from tkinter import ttk, filedialog
@@ -56,6 +58,7 @@ def ask_export_options(layer_name, has_selection, initial_dir, name_for):
     scope = tk.StringVar(value="image")
     sel_only = tk.BooleanVar(value=False)
     transparent = tk.BooleanVar(value=False)
+    sprite = tk.BooleanVar(value=False)
 
     frame = ttk.Frame(root, padding=12)
     frame.grid()
@@ -72,8 +75,26 @@ def ask_export_options(layer_name, has_selection, initial_dir, name_for):
         ttk.Label(frame, text="   (nothing is selected)", foreground="#777777").grid(row=4, column=0, sticky="w")
 
     ttk.Label(frame, text="Background:").grid(row=5, column=0, sticky="w", pady=(10, 0))
-    ttk.Checkbutton(frame, text="Transparent (otherwise white)",
-                    variable=transparent).grid(row=6, column=0, sticky="w", padx=(12, 0))
+    transparent_box = ttk.Checkbutton(frame, text="Transparent (otherwise white)", variable=transparent)
+    transparent_box.grid(row=6, column=0, sticky="w", padx=(12, 0))
+
+    # Sprite: crop to the painted pixels and save the pivot next to the PNG
+    ttk.Label(frame, text="Sprite:").grid(row=7, column=0, sticky="w", pady=(10, 0))
+    sprite_box = ttk.Checkbutton(frame, text="Crop to the art and save its pivot (.json)", variable=sprite)
+    sprite_box.grid(row=8, column=0, sticky="w", padx=(12, 0))
+    if not has_pivot:
+        sprite_box.state(["disabled"])
+        ttk.Label(frame, text="   (set a pivot first: Pivot button or P)",
+                  foreground="#777777").grid(row=9, column=0, sticky="w")
+
+    def on_sprite(*_):
+        # Sprites are always transparent
+        if sprite.get():
+            transparent.set(True)
+            transparent_box.state(["disabled"])
+        else:
+            transparent_box.state(["!disabled"])
+    sprite.trace_add("write", on_sprite)
 
     def save_as():
         path = filedialog.asksaveasfilename(
@@ -82,11 +103,12 @@ def ask_export_options(layer_name, has_selection, initial_dir, name_for):
             defaultextension=".png", filetypes=[("PNG image", "*.png")])
         if path:
             result["value"] = {"scope": scope.get(), "selection_only": bool(sel_only.get() and has_selection),
-                               "transparent": bool(transparent.get()), "path": path}
+                               "transparent": bool(transparent.get()),
+                               "sprite": bool(sprite.get() and has_pivot), "path": path}
             root.destroy()
 
     actions = ttk.Frame(frame)
-    actions.grid(row=7, column=0, sticky="e", pady=(12, 0))
+    actions.grid(row=10, column=0, sticky="e", pady=(12, 0))
     ttk.Button(actions, text="Cancel", command=root.destroy).pack(side="right", padx=(4, 0))
     ttk.Button(actions, text="Save As...", command=save_as).pack(side="right")
     root.bind("<Return>", lambda _e: save_as())
@@ -134,6 +156,5 @@ def safe_filename(text):
 
 
 def default_dir():
-    path = os.path.abspath("pixel_art_output")
-    os.makedirs(path, exist_ok=True)
-    return path
+    """Pictures/Pixel Art: outside the project, so rebuilding the .exe can't touch it."""
+    return paths.save_dir()

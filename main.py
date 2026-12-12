@@ -1,4 +1,4 @@
-"""
+r"""
 Pixel Art — standalone pixel art editor.
 
 Run from the PixelArt project root:
@@ -17,6 +17,8 @@ Controls:
     E / L / C / R       Pick / Line / Curve / Rect select tool
     Shift (line tool)   Snap line to 0/45/90 degrees
     G                   Toggle pixel grid
+    P                   Set the selected layer's pivot (click a pixel; right-click removes)
+    Shift+P             Show / hide the pivot
     Ctrl+Z              Undo the last change to the SELECTED layer only
     Ctrl+Y / Ctrl+Shift+Z  Redo on the selected layer
     Ctrl+Alt+Z / Ctrl+Alt+Y  Undo / redo layer changes (add, delete, move,
@@ -42,6 +44,23 @@ Saves and exports go to Pictures\Pixel Art by default, outside the project, so
 rebuilding the .exe with PyInstaller can't delete them.
 
 Texture (left panel) varies the colour of brush strokes, lines and fills.
+
+Sprites: each layer has its own pivot. Press P (or Set Pivot in the top bar)
+and click a pixel to set the pivot of the selected layer(s); right-click while
+placing removes it. Only the selected layer's pivot is drawn; Shift+P (or Show
+Pivot) hides/shows it. Pivots are saved in the project and undone with
+Ctrl+Alt+Z. Export PNG > "Crop to the art and save its pivot" writes a PNG
+cropped to its painted pixels plus <name>.json = {"pivot": [x, y]}, the selected
+layer's pivot measured from the PNG's top-left (it can be outside the image).
+In a game, draw each PNG at (x - pivot_x, y - pivot_y): parts whose pivots are
+on the same canvas pixel (a body, several hairstyles) line up as in the editor.
+An empty layer exports as a 1x1 transparent PNG with pivot [0, 0].
+
+Canvas Colors (left panel) lists the colours on the current layer. Click one
+and the Hue/Sat/Val sliders recolour it. Ctrl+click to pick several (Shift+click
+for a range): the sliders then shift every picked colour by the same amount -
+hue turns them all round the colour wheel, Sat/Val raise or lower each one.
+The sliders show the last colour clicked (the one with the white ring).
 
 Layers are managed from the right-hand panel (drag its left edge to resize it;
 the width is remembered). Double-click a layer to rename it.
@@ -139,7 +158,7 @@ def main():
     pygame.init()
     set_window_icon()          # before the window opens, so it appears straight away
     screen = open_window()
-    pygame.display.set_caption("Pixel Editor Software")
+    pygame.display.set_caption("Pixel Art")
 
     fonts = FontManager()
     app = PixelArtApp(screen, fonts, CANVAS_ROWS, CANVAS_COLS, zoom=INITIAL_ZOOM)

@@ -25,7 +25,8 @@ class PaletteSwatch:
         self.left_padding = left_padding
         self.top_padding = top_padding
         self.rect = None
-        self.focused = False
+        self.focused = False     # the primary pick (the sliders show this one)
+        self.selected = False    # one of several picked canvas colours
 
     def draw(self, screen, x, y):
         draw_x = x + self.PAD
@@ -35,9 +36,13 @@ class PaletteSwatch:
         self.rect = pygame.Rect(draw_x, draw_y, draw_w, draw_h)
         r, g, b = hsv2rgb(self.h, self.s, self.v)
         pygame.draw.rect(screen, (r, g, b), self.rect)
-        border_color = (255, 220, 0) if self.focused else (60, 60, 60)
-        border_width = 2 if self.focused else 1
-        pygame.draw.rect(screen, border_color, self.rect, border_width)
+        if self.focused or self.selected:
+            pygame.draw.rect(screen, (255, 220, 0), self.rect, 2)
+            if self.focused and self.selected:
+                # The one the sliders show gets an extra white ring
+                pygame.draw.rect(screen, (255, 255, 255), self.rect.inflate(-4, -4), 1)
+        else:
+            pygame.draw.rect(screen, (60, 60, 60), self.rect, 1)
 
     def collide_with(self, mouse_pos):
         return self.rect is not None and self.rect.collidepoint(mouse_pos)

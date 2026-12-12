@@ -85,6 +85,9 @@ class Layer:
         self.alpha = np.zeros((rows, cols), dtype=bool)
         self.swatch_ids = np.full((rows, cols), NO_SWATCH, dtype=np.int32)
         self.slots = []   # canvas-colour slots for this layer (managed by the app)
+        # Sprite pivot: (row, col) of one pixel, or None. An exported sprite
+        # carries it so a game can line it up with other parts (see export_png).
+        self.pivot = None
         self.undo = []    # this layer's own history (snapshots; managed by history.py)
         self.redo = []
 
@@ -105,20 +108,27 @@ class Layer:
         layer.alpha = np.array(alpha, dtype=bool)
         layer.swatch_ids = np.array(swatch_ids, dtype=np.int32)
         layer.slots = []
+        layer.pivot = None
         layer.undo, layer.redo = [], []
         return layer
 
     def resize(self, new_rows, new_cols, anchor):
+        old_rows, old_cols = self.alpha.shape
         self.pixels = resized_array(self.pixels, new_rows, new_cols, anchor, 255)
         self.alpha = resized_array(self.alpha, new_rows, new_cols, anchor, False)
         self.swatch_ids = resized_array(self.swatch_ids, new_rows, new_cols, anchor, NO_SWATCH)
         for slot in self.slots:
             slot['mask'] = resized_array(slot['mask'], new_rows, new_cols, anchor, False)
         self.slots = [s for s in self.slots if s['mask'].any()]
+        if self.pivot is not None:          # the pivot moves with the art (or goes if cropped off)
+            r = self.pivot[0] + math.floor((new_rows - old_rows) * anchor[0])
+            c = self.pivot[1] + math.floor((new_cols - old_cols) * anchor[1])
+            self.pivot = (r, c) if 0 <= r < new_rows and 0 <= c < new_cols else None
 
     def duplicate(self, name):
         dup = Layer.from_arrays(Layer._take_uid(), name, self.visible,
                                 self.pixels, self.alpha, self.swatch_ids)
+        dup.pivot = self.pivot
         return dup
 
 
@@ -609,6 +619,8 @@ class PixelCanvas:
         targets = self.merge_targets()
         if len(targets) > 1:
             dest = targets[0]
+            if dest.pivot is None:
+                dest.pivot = next((l.pivot for l in targets if l.pivot is not None), None)
             for layer in targets[1:]:
                 m = layer.alpha
                 dest.pixels[m] = layer.pixels[m]
@@ -633,6 +645,7 @@ class PixelCanvas:
                 merged.swatch_ids[layer.alpha] = layer.swatch_ids[layer.alpha]
                 merged.alpha |= layer.alpha
             merged.visible = group.visible
+            merged.pivot = next((l.pivot for l in visible if l.pivot is not None), None)
             parent = self.parent_of(group)
             parent.children[parent.children.index(group)] = merged
             self.select_only(merged)

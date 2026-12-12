@@ -19,8 +19,10 @@ from brushes import Brush, BrushLibrary, MAX_CUSTOM_SIZE
 from brush_editor import edit_brush
 import file_dialogs
 
-ZOOM_MIN = 2
-ZOOM_MAX = 24
+# Screen pixels per canvas pixel. Below 1x, several canvas pixels share a screen pixel.
+ZOOM_LEVELS = ((1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2, 1, 1.25, 1.5, 1.75)   # finer steps from 1x to 2x
+               + tuple(range(2, 25)))
+ZOOM_MIN, ZOOM_MAX = ZOOM_LEVELS[0], ZOOM_LEVELS[-1]
 BG_COLOR = (110, 110, 110)
 HISTORY_LIMIT = 100
 HISTORY_MAX_BYTES = 768 * 1024 * 1024   # undo memory budget (only bites on huge canvases)
@@ -70,7 +72,7 @@ class PixelArtApp:
         # Where files go and what they're called (updated by save/open)
         self._file_dir = None       # set lazily to Pictures/Pixel Art (see paths.py)
         self._file_stem = "drawing"
-        self.panel.on_palette_colour_changed = self._replace_canvas_colour
+        self.panel.on_canvas_colours_changed = self._recolour_canvas_colours
         self.panel.on_canvas_colour_selected = self._on_canvas_colour_selected
         self.panel.on_new_brush = self._new_brush
         self.panel.on_edit_brush = self._edit_brush
@@ -154,6 +156,12 @@ class PixelArtApp:
         self.deselect_btn = bar_button("Deselect", self._deselect)                       # Esc
         self.mirror_h_btn = bar_button("Mirror H", lambda: self.mirror_selection("h"))   # H
         self.mirror_v_btn = bar_button("Mirror V", lambda: self.mirror_selection("v"))   # V
+        # Pivot: click it (or press P), then click a pixel. Right-click removes it.
+        self.pivot_btn = bar_button("Set Pivot", self._toggle_pivot_mode)                # P
+        self.show_pivot_btn = bar_button("Show Pivot", self._toggle_show_pivot)         # Shift+P
+        self._placing_pivot = False
+        self._show_pivot = True
+        self.show_pivot_btn.focused = True
 
         self._rng = np.random.default_rng()   # seeds for textured strokes and fills
         self._stroke_seed = 0
@@ -249,6 +257,12 @@ class PixelArtApp:
         elif k == pygame.K_HOME:
             self._pan_x = self._pan_y = 0     # re-centre the canvas
             self._recalc_canvas_pos()
+        elif k == pygame.K_p and not ctrl and shift:
+            self._toggle_show_pivot()
+        elif k == pygame.K_p and not ctrl:
+            self._toggle_pivot_mode()
+        elif k == pygame.K_ESCAPE and self._placing_pivot:
+            self._set_pivot_mode(False)
         elif k == pygame.K_ESCAPE and self.layer_panel.drag_pending:
             self.layer_panel.cancel_drag()
         elif k == pygame.K_ESCAPE:
@@ -318,6 +332,10 @@ class PixelArtApp:
                 if self.panel.tool != prev_tool:
                     self._on_tool_changed(prev_tool)
                 self._dragged_slider = component if isinstance(component, Slider) else None
+            elif self._placing_pivot:
+                if on_canvas:
+                    self.set_pivot(*self._cell_at(pos))
+                self._set_pivot_mode(False)
             elif self._line_phase == "bend" and not self.panel.is_on_panel(pos):
                 self._line_left_down(pos)   # bending drag may start off-canvas
             elif on_canvas or selecting_outside:
@@ -341,6 +359,9 @@ class PixelArtApp:
                 return
             if self.panel.is_on_panel(pos):
                 self.panel.handle_right_click(pos)
+            elif self._placing_pivot:
+                self.set_pivot(None)
+                self._set_pivot_mode(False)
             elif self._line_phase == "bend":
                 self._cancel_line()
             elif on_canvas or selecting_outside:
@@ -425,6 +446,7 @@ class PixelArtApp:
             self.panel._set_tool(tool)
 
     def _on_tool_changed(self, prev_tool):
+        self._set_pivot_mode(False)
         # Switching away while mid-operation: finalize cleanly
         if prev_tool in SELECT_TOOLS:
             self._finalize_marquee_state()
@@ -1175,7 +1197,8 @@ class PixelArtApp:
         stash = {layer: (self._capture_layer(layer), list(layer.undo), list(layer.redo))
                  for layer in stash_layers}
         return DocSnap(tree_snapshot(self.canvas.root), self.canvas.active_layer,
-                       self.canvas.selected_group, (self.canvas.rows, self.canvas.cols), stash)
+                       self.canvas.selected_group, (self.canvas.rows, self.canvas.cols), stash,
+                       {layer: layer.pivot for layer in self.canvas.layers})
 
     def _restore_doc(self, snap):
         """Ctrl+Alt+Z: put the layer tree (and any stashed pixels) back."""
@@ -1193,6 +1216,8 @@ class PixelArtApp:
                     rebuild(obj, item[5])
                 group.children.append(obj)
         rebuild(self.canvas.root, snap.tree)
+        for layer, pivot in snap.pivot.items():
+            layer.pivot = pivot
         for layer, (layer_snap, undo, redo) in snap.stash.items():
             self._apply_layer_snap(layer, layer_snap)
             layer.undo, layer.redo = list(undo), list(redo)
@@ -1288,17 +1313,38 @@ class PixelArtApp:
         self._active_slot_id = slot_id
 
     def _replace_canvas_colour(self, old_rgb, new_rgb):
-        """Recolour a canvas colour. On the active layer only that swatch's pixels
-        change; on other selected layers, every pixel of the old colour does."""
-        old = np.array(old_rgb, dtype=np.uint8)
+        """Recolour the focused canvas colour (see _recolour_canvas_colours)."""
+        self._recolour_canvas_colours([(self._active_slot_id, old_rgb, new_rgb)])
+
+    def _recolour_canvas_colours(self, changes):
+        """Recolour canvas colours: changes = [(slot_id, old_rgb, new_rgb), ...].
+        On the active layer only each swatch's own pixels change; on other
+        selected layers, every pixel of the old colour does. All the pixels to
+        change are found before any are written, so shifting several colours at
+        once can't catch one colour that's just become another's old value."""
+        def pack(rgb):
+            return (int(rgb[0]) << 16) | (int(rgb[1]) << 8) | int(rgb[2])
+
         changed = False
+        active = self.canvas.active_layer
         for layer in self.canvas.target_layers():
-            colour_match = layer.alpha & np.all(layer.pixels == old, axis=-1)
-            slot = None
-            if layer is self.canvas.active_layer:
-                slot = next((s for s in layer.slots if s['id'] == self._active_slot_id), None)
-            mask = (slot['mask'] & colour_match) if slot is not None else colour_match
-            if mask.any():
+            px = layer.pixels.astype(np.uint32)
+            packed = (px[..., 0] << 16) | (px[..., 1] << 8) | px[..., 2]
+            writes = []
+            done = set()          # other layers: each old colour is moved once
+            for slot_id, old_rgb, new_rgb in changes:
+                slot = None
+                if layer is active:
+                    slot = next((s for s in layer.slots if s['id'] == slot_id), None)
+                elif pack(old_rgb) in done:
+                    continue
+                done.add(pack(old_rgb))
+                mask = layer.alpha & (packed == pack(old_rgb))
+                if slot is not None:
+                    mask &= slot['mask']
+                if mask.any():
+                    writes.append((mask, new_rgb, slot))
+            for mask, new_rgb, slot in writes:
                 layer.pixels[mask] = new_rgb
                 if slot is not None:
                     slot['rgb'] = new_rgb
@@ -1399,16 +1445,24 @@ class PixelArtApp:
         targets = self.canvas.target_layers()
         label = targets[0].name if len(targets) == 1 else f"{len(targets)} selected layers"
         options = file_dialogs.ask_export_options(label, has_sel,
-                                                  self._dir(), self._export_name)
+                                                  self._dir(), self._export_name,
+                                                  has_pivot=self.canvas.active_layer.pivot is not None)
         if options:
-            self.export_png(options["path"], options["scope"],
-                            options["selection_only"], options["transparent"])
+            self.export_png(options["path"], options["scope"], options["selection_only"],
+                            options["transparent"], sprite=options.get("sprite", False))
 
-    def export_png(self, path, scope="image", selection_only=False, transparent=False):
+    def export_png(self, path, scope="image", selection_only=False, transparent=False, sprite=False):
         """Write a PNG.
         scope: "image" = all visible layers flattened, "layer" = the current layer only.
         selection_only: keep only the selected pixels and crop to the selection.
-        transparent: empty pixels are transparent instead of white."""
+        transparent: empty pixels are transparent instead of white.
+        sprite: crop to the painted pixels (transparent background) and write
+            <name>.json next to it holding {"pivot": [x, y]}: the selected layer's
+            pivot measured from the cropped image's top-left. Draw the PNG at
+            (x - pivot_x, y - pivot_y); sprites whose pivots sit on the same canvas
+            pixel line up as they did here. Needs the selected layer to have a
+            pivot. Nothing painted gives a 1x1 transparent PNG at the pivot
+            (pivot [0, 0]), so an empty variant (e.g. "no hair") still has its pair."""
         self._settle()
         if scope == "layer":
             layers = self.canvas.target_layers()          # the selected layer(s)
@@ -1418,8 +1472,23 @@ class PixelArtApp:
         if selection_only and self._sel_mask is not None:
             alpha &= self._sel_mask
             rgb[~self._sel_mask] = 255
-            r1, r2, c1, c2 = self._sel_r1, self._sel_r2 + 1, self._sel_c1, self._sel_c2 + 1
+            if not sprite:                    # a sprite crops tighter below
+                r1, r2, c1, c2 = self._sel_r1, self._sel_r2 + 1, self._sel_c1, self._sel_c2 + 1
+                rgb, alpha = rgb[r1:r2, c1:c2], alpha[r1:r2, c1:c2]
+        pivot = None
+        if sprite:
+            canvas_pivot = self.canvas.active_layer.pivot
+            if canvas_pivot is None:
+                raise ValueError("set a pivot on the selected layer before exporting a sprite")
+            rows, cols = np.flatnonzero(alpha.any(axis=1)), np.flatnonzero(alpha.any(axis=0))
+            if rows.size:
+                r1, r2, c1, c2 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+            else:                                 # empty: one clear pixel at the pivot
+                r1, c1 = canvas_pivot
+                r2, c2 = r1 + 1, c1 + 1
             rgb, alpha = rgb[r1:r2, c1:c2], alpha[r1:r2, c1:c2]
+            pivot = [int(canvas_pivot[1] - c1), int(canvas_pivot[0] - r1)]   # [x, y]
+            transparent = True
         h, w = alpha.shape
         surf = pygame.Surface((w, h), pygame.SRCALPHA)
         pygame.surfarray.blit_array(surf, rgb.swapaxes(0, 1))
@@ -1429,7 +1498,12 @@ class PixelArtApp:
         if not path.lower().endswith(".png"):
             path += ".png"
         pygame.image.save(surf, path)
-        print(f"Exported: {path} ({w}x{h})")
+        if pivot is not None:
+            with open(os.path.splitext(path)[0] + ".json", "w") as f:
+                json.dump({"pivot": pivot}, f)
+            print(f"Exported sprite: {path} ({w}x{h}, pivot {pivot[0]},{pivot[1]})")
+        else:
+            print(f"Exported: {path} ({w}x{h})")
         return path
 
     def _save_project_dialog(self):
@@ -1452,6 +1526,7 @@ class PixelArtApp:
             active=np.array(self.canvas.active_index),
             tree=np.array(json.dumps(self._tree_to_json(
                 self.canvas.root, {id(l): i for i, l in enumerate(layers)}))),
+            pivots=np.array([l.pivot if l.pivot is not None else (-1, -1) for l in layers]).reshape(-1, 2),
         )
         self._remember_file(path)
         print(f"Saved project: {path}")
@@ -1482,9 +1557,11 @@ class PixelArtApp:
         try:
             if os.path.splitext(path)[1].lower() == ".npz" or self._is_npy(path):
                 pixels, alpha, names, visible, active, tree = self._read_canvas_file(path)
+                pivots = self._read_pivots(path, len(pixels))
             else:
                 pixels, alpha = self._read_image(path)
                 names, visible, active, tree = [os.path.splitext(os.path.basename(path))[0]], [True], 0, None
+                pivots = [None]
         except Exception as e:
             print(f"Failed to load {path}: {e}")
             return f"{os.path.basename(path)} isn't an image or canvas file this app can read.\n\n{e}"
@@ -1504,6 +1581,8 @@ class PixelArtApp:
             layer.alpha[:] = alpha[i]
             layer.pixels[layer.alpha] = pixels[i][layer.alpha]
             layer.visible = visible[i]
+            p = pivots[i] if i < len(pivots) else None
+            layer.pivot = p if p is not None and 0 <= p[0] < rows and 0 <= p[1] < cols else None
             layers.append(layer)
         root = self._tree_from_json(tree, layers) if tree else None
         self._settle()
@@ -1511,6 +1590,7 @@ class PixelArtApp:
         self._deselect()
         with self._doc.action():            # Ctrl+Alt+Z goes back to the previous document
             self.canvas.set_layers(layers, active, root)
+        self._set_pivot_mode(False)
         self._active_slot_id = None
         self.renderer.mark_dirty()
         self._pan_x = self._pan_y = 0
@@ -1523,6 +1603,22 @@ class PixelArtApp:
     def _is_npy(path):
         with open(path, "rb") as f:
             return f.read(6) == b"\x93NUMPY"
+
+    @staticmethod
+    def _read_pivots(path, n):
+        """Each layer's pivot saved in a project, as (row, col) or None."""
+        def as_pivot(v):
+            r, c = (int(x) for x in v)
+            return (r, c) if r >= 0 and c >= 0 else None
+        try:
+            with np.load(path) as data:
+                if "pivots" in data.files:
+                    return [as_pivot(v) for v in data["pivots"]]
+                if "pivot" in data.files:            # saved when there was one pivot per canvas
+                    return [as_pivot(data["pivot"])] * n
+        except (AttributeError, ValueError, TypeError):
+            pass                                     # an old .npy file: no pivots
+        return [None] * n
 
     @staticmethod
     def _read_canvas_file(path):
@@ -1671,20 +1767,23 @@ class PixelArtApp:
         """Zoom in/out, keeping the canvas point under `anchor` (a screen
         position) still. Defaults to the centre of the view area."""
         old = self.renderer.zoom
-        new = max(ZOOM_MIN, min(ZOOM_MAX, old + delta))
+        i = min(range(len(ZOOM_LEVELS)), key=lambda k: abs(ZOOM_LEVELS[k] - old))
+        new = ZOOM_LEVELS[max(0, min(len(ZOOM_LEVELS) - 1, i + delta))]
         if new == old:
             return
         if anchor is None:
             anchor = self._view_area().center
         ax, ay = anchor
-        # Canvas position (in cells, fractional) under the anchor before zooming
-        fx = (ax - self.canvas_x) / old
-        fy = (ay - self.canvas_y) / old
+        # Canvas position (in cells, fractional) under the anchor before zooming.
+        # Uses the unrounded position so zooming far out and back in doesn't drift.
+        px, py = getattr(self, "_canvas_pos_f", (self.canvas_x, self.canvas_y))
+        fx = (ax - px) / old
+        fy = (ay - py) / old
         self.renderer.zoom = new
         self.renderer.mark_dirty()
         cx, cy = self._centred_pos()
-        self._pan_x = round(ax - fx * new) - cx
-        self._pan_y = round(ay - fy * new) - cy
+        self._pan_x = (ax - fx * new) - cx
+        self._pan_y = (ay - fy * new) - cy
         self._recalc_canvas_pos()
 
     def _centred_pos(self):
@@ -1701,7 +1800,8 @@ class PixelArtApp:
         x = max(area.left - dw + mx, min(area.right - mx, cx + self._pan_x))
         y = max(area.top - dh + my, min(area.bottom - my, cy + self._pan_y))
         self._pan_x, self._pan_y = x - cx, y - cy
-        self.canvas_x, self.canvas_y = x, y
+        self._canvas_pos_f = (x, y)                       # exact (pan can be fractional)
+        self.canvas_x, self.canvas_y = int(round(x)), int(round(y))
 
     # ------------------------------------------------------------------
     # Rendering
@@ -1716,6 +1816,7 @@ class PixelArtApp:
         self._draw_line_preview()
         self.panel.update_hover(pygame.mouse.get_pos())
         self._draw_canvas_colour_highlight()
+        self._draw_pivot()
         self._draw_brush_cursor()
         self._draw_rulers()
         self._draw_status_bar()
@@ -1732,18 +1833,48 @@ class PixelArtApp:
         vis = self._visible_cells()
         if vis is None:
             return
-        r0, r1, c0, c1 = vis
-        sub = mask[r0:r1, c0:c1]
+        r0, r1, c0, c1 = self._block_align(vis)
+        sub = self._reduce_mask(mask[r0:r1, c0:c1])
         if not sub.any():
             return
-        zoom = self.renderer.zoom
-        scaled = np.repeat(np.repeat(sub, zoom, axis=0), zoom, axis=1)
-        surf = pygame.Surface(((c1 - c0) * zoom, (r1 - r0) * zoom), pygame.SRCALPHA)
-        surf.fill((*rgb, 0))
-        a = pygame.surfarray.pixels_alpha(surf)
-        a[:] = np.where(scaled.T, alpha, 0)
+        h, w = sub.shape
+        small = pygame.Surface((w, h), pygame.SRCALPHA)
+        small.fill((*rgb, 0))
+        a = pygame.surfarray.pixels_alpha(small)
+        a[:] = np.where(sub.T, alpha, 0)
         del a
-        self.screen.blit(surf, (self.canvas_x + c0 * zoom, self.canvas_y + r0 * zoom))
+        self._blit_cells(small, r0, c0, r1 - r0, c1 - c0)
+
+    # Helpers for drawing cell-resolution overlays at any zoom (including < 1x)
+
+    def _block(self):
+        """Canvas pixels per screen pixel when zoomed out below 1x (else 1)."""
+        z = self.renderer.zoom
+        return max(1, int(round(1 / z))) if z < 1 else 1
+
+    def _block_align(self, vis):
+        """Snap a visible cell range to whole zoomed-out blocks, so overlays don't shimmer."""
+        r0, r1, c0, c1 = vis
+        k = self._block()
+        return (r0 // k * k, min(self.canvas.rows, -(-r1 // k) * k),
+                c0 // k * k, min(self.canvas.cols, -(-c1 // k) * k))
+
+    def _reduce_mask(self, mask):
+        """Zoomed out: a screen pixel is on if any canvas pixel under it is (thin lines stay visible)."""
+        k = self._block()
+        if k == 1:
+            return mask
+        h, w = mask.shape
+        padded = np.zeros((-(-h // k) * k, -(-w // k) * k), dtype=bool)
+        padded[:h, :w] = mask
+        return padded.reshape(padded.shape[0] // k, k, padded.shape[1] // k, k).any(axis=(1, 3))
+
+    def _blit_cells(self, small, r0, c0, rows, cols):
+        """Draw a surface that covers rows x cols canvas cells starting at (r0, c0)."""
+        zoom = self.renderer.zoom
+        size = (max(1, round(cols * zoom)), max(1, round(rows * zoom)))
+        surf = small if small.get_size() == size else pygame.transform.scale(small, size)
+        self.screen.blit(surf, (round(self.canvas_x + c0 * zoom), round(self.canvas_y + r0 * zoom)))
 
     def _draw_canvas_colour_highlight(self):
         slot_id = self.panel.get_hovered_canvas_slot_id()
@@ -1787,8 +1918,8 @@ class PixelArtApp:
                 handles.append(((r0 + r1) // 2, (c0 + c1) // 2))
         zoom = self.renderer.zoom
         for r, c in handles:
-            cx = self.canvas_x + c * zoom + zoom // 2
-            cy = self.canvas_y + r * zoom + zoom // 2
+            cx = self.canvas_x + c * zoom + zoom / 2
+            cy = self.canvas_y + r * zoom + zoom / 2
             rect = pygame.Rect(0, 0, 8, 8)
             rect.center = (cx, cy)
             pygame.draw.rect(self.screen, (255, 255, 255), rect)
@@ -1820,28 +1951,32 @@ class PixelArtApp:
         self.screen.set_clip(top.union(left))
         if self._marquee_state == "boxing":
             br1, bc1, br2, bc2 = self._box_bounds()
-            pygame.draw.rect(self.screen, RULER_SEL, (x0 + bc1 * zoom, top.y, (bc2 - bc1 + 1) * zoom, RULER))
-            pygame.draw.rect(self.screen, RULER_SEL, (left.x, y0 + br1 * zoom, lw, (br2 - br1 + 1) * zoom))
+            pygame.draw.rect(self.screen, RULER_SEL, (x0 + bc1 * zoom, top.y, max(1, (bc2 - bc1 + 1) * zoom), RULER))
+            pygame.draw.rect(self.screen, RULER_SEL, (left.x, y0 + br1 * zoom, lw, max(1, (br2 - br1 + 1) * zoom)))
         elif self._sel_mask is not None or self._sel_pixels is not None:
             pygame.draw.rect(self.screen, RULER_SEL,
-                             (x0 + self._sel_c1 * zoom, top.y, (self._sel_c2 - self._sel_c1 + 1) * zoom, RULER))
+                             (x0 + self._sel_c1 * zoom, top.y, max(1, (self._sel_c2 - self._sel_c1 + 1) * zoom), RULER))
             pygame.draw.rect(self.screen, RULER_SEL,
-                             (left.x, y0 + self._sel_r1 * zoom, lw, (self._sel_r2 - self._sel_r1 + 1) * zoom))
+                             (left.x, y0 + self._sel_r1 * zoom, lw, max(1, (self._sel_r2 - self._sel_r1 + 1) * zoom)))
         hovered = self._hovered_cell()
         if hovered is not None:
             r, c = hovered
-            pygame.draw.rect(self.screen, RULER_HOVER, (x0 + c * zoom, top.y, zoom, RULER))
-            pygame.draw.rect(self.screen, RULER_HOVER, (left.x, y0 + r * zoom, lw, zoom))
+            pygame.draw.rect(self.screen, RULER_HOVER, (x0 + c * zoom, top.y, max(2, zoom), RULER))
+            pygame.draw.rect(self.screen, RULER_HOVER, (left.x, y0 + r * zoom, lw, max(2, zoom)))
 
         step = self._ruler_step(zoom)
         # Only the ticks that are on screen (canvases can be thousands of cells)
-        c_first = max(0, (top.left - x0) // zoom)
-        c_last = min(self.canvas.cols, (top.right - x0) // zoom + 1)
-        r_first = max(0, (left.top - y0) // zoom)
-        r_last = min(self.canvas.rows, (left.bottom - y0) // zoom + 1)
+        c_first = max(0, int((top.left - x0) // zoom))
+        c_last = min(self.canvas.cols, int((top.right - x0) // zoom) + 1)
+        r_first = max(0, int((left.top - y0) // zoom))
+        r_last = min(self.canvas.rows, int((left.bottom - y0) // zoom) + 1)
+        # Only label/tick cells that are a multiple of the step (keeps it cheap far out)
+        c_first -= c_first % step
+        r_first -= r_first % step
+        minor = 1 if zoom >= 4 else step
 
         self.screen.set_clip(top)
-        for c in range(c_first, c_last + 1):
+        for c in range(c_first, c_last + 1, minor):
             x = x0 + c * zoom
             if c % step == 0:
                 pygame.draw.line(self.screen, RULER_TICK, (x, top.y), (x, top.bottom - 1))
@@ -1851,7 +1986,7 @@ class PixelArtApp:
                 pygame.draw.line(self.screen, RULER_TICK, (x, top.bottom - 5), (x, top.bottom - 1))
 
         self.screen.set_clip(left)
-        for r in range(r_first, r_last + 1):
+        for r in range(r_first, r_last + 1, minor):
             y = y0 + r * zoom
             if r % step == 0:
                 pygame.draw.line(self.screen, RULER_TICK, (left.x, y), (left.right - 1, y))
@@ -1931,15 +2066,16 @@ class PixelArtApp:
         local = (slice(r0 - self._sel_r1, r1 - self._sel_r1), slice(c0 - self._sel_c1, c1 - self._sel_c1))
         px = self._sel_pixels[local]
         shown = self._sel_rel_mask[local] & self._sel_alpha[local]
-
-        scaled_px   = np.repeat(np.repeat(px,    zoom, axis=0), zoom, axis=1)
-        scaled_mask = np.repeat(np.repeat(shown, zoom, axis=0), zoom, axis=1)
-        surf = pygame.Surface(((c1 - c0) * zoom, (r1 - r0) * zoom), pygame.SRCALPHA)
-        pygame.surfarray.blit_array(surf, scaled_px.swapaxes(0, 1))
-        alpha = pygame.surfarray.pixels_alpha(surf)
-        alpha[:] = np.where(scaled_mask.T, 255, 0)
+        k = self._block()
+        if k > 1:                                # zoomed out: one sample per screen pixel
+            px, shown = px[::k, ::k], self._reduce_mask(shown)[:px[::k, ::k].shape[0], :px[::k, ::k].shape[1]]
+        h, w = shown.shape
+        small = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.surfarray.blit_array(small, px.swapaxes(0, 1))
+        alpha = pygame.surfarray.pixels_alpha(small)
+        alpha[:] = np.where(shown.T, 255, 0)
         del alpha
-        self.screen.blit(surf, (self.canvas_x + c0 * zoom, self.canvas_y + r0 * zoom))
+        self._blit_cells(small, r0, c0, r1 - r0, c1 - c0)
 
     def _draw_marching_ants(self):
         zoom  = self.renderer.zoom
@@ -1954,6 +2090,9 @@ class PixelArtApp:
             mask = self._sel_mask
             r_off, c_off = 0, 0
         else:
+            return
+        if zoom < 2:
+            self._draw_outline_pixels(mask, r_off, c_off, dash_color, offset)
             return
 
         above    = np.zeros_like(mask); above[1:]      = mask[:-1]
@@ -2030,12 +2169,60 @@ class PixelArtApp:
             y0 = self.canvas_y + (int(r) + r_off) * zoom
             v_seg(x0 + zoom, y0, y0 + zoom)
 
+    def _draw_outline_pixels(self, mask, r_off, c_off, colour, offset):
+        """Selection outline when zoomed out: worked out per screen pixel instead of
+        per canvas pixel (which would be thousands of tiny lines)."""
+        rows, cols = self.canvas.rows, self.canvas.cols
+        full = np.zeros((rows, cols), dtype=bool)
+        r1, c1 = max(0, r_off), max(0, c_off)
+        r2, c2 = min(rows, r_off + mask.shape[0]), min(cols, c_off + mask.shape[1])
+        if r2 <= r1 or c2 <= c1:
+            return
+        full[r1:r2, c1:c2] = mask[r1 - r_off:r2 - r_off, c1 - c_off:c2 - c_off]
+        vis = self._visible_cells()
+        if vis is None:
+            return
+        vr0, vr1, vc0, vc1 = self._block_align(vis)
+        cells = full[vr0:vr1, vc0:vc1]
+        if not cells.any():
+            return
+        k = self._block()
+        small = self._reduce_mask(cells)
+        if k == 1:            # 1x: one screen pixel per cell already
+            small = cells
+        padded = np.pad(small, 1)
+        inner = padded[1:-1, 1:-1]
+        edge = inner & ~(padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:])
+        h, w = edge.shape
+        yy, xx = np.mgrid[0:h, 0:w]
+        light = ((xx + yy + offset // 2) // 3) % 2 == 0          # animated dashes
+        surf = pygame.Surface((w, h), pygame.SRCALPHA)
+        rgb = np.zeros((h, w, 3), dtype=np.uint8)
+        rgb[light] = colour
+        pygame.surfarray.blit_array(surf, rgb.swapaxes(0, 1))
+        a = pygame.surfarray.pixels_alpha(surf)
+        a[:] = np.where(edge.T, 255, 0)
+        del a
+        scale = 1 if k > 1 else self.renderer.zoom
+        size = (max(1, round(w * scale)), max(1, round(h * scale)))
+        if size != (w, h):
+            surf = pygame.transform.scale(surf, size)
+        self.screen.blit(surf, (round(self.canvas_x + vc0 * self.renderer.zoom),
+                                round(self.canvas_y + vr0 * self.renderer.zoom)))
+
     def _draw_brush_outline(self, row, col, color, footprint=None):
         """Outline the cells a brush would cover. Defaults to the round
         selection brush; painting tools pass the chosen brush shape."""
         zoom = self.renderer.zoom
         if footprint is None:
             footprint = disk_footprint(self.panel.get_brush_radius())
+        if zoom < 2:
+            # Too small to outline cell by cell: a box around the brush instead
+            h, w = footprint.shape
+            x0 = self.canvas_x + (col - w // 2) * zoom
+            y0 = self.canvas_y + (row - h // 2) * zoom
+            pygame.draw.rect(self.screen, color, (x0 - 1, y0 - 1, max(3, w * zoom + 2), max(3, h * zoom + 2)), 1)
+            return
         drs, dcs = footprint_offsets(footprint)
         affected = {(row + int(dr), col + int(dc)) for dr, dc in zip(drs, dcs)}
         for (r, c) in affected:
@@ -2051,6 +2238,8 @@ class PixelArtApp:
                     pygame.draw.line(self.screen, color, (ex0, ey0), (ex1, ey1), 1)
 
     def _draw_brush_cursor(self):
+        if self._placing_pivot:
+            return
         mouse_pos = pygame.mouse.get_pos()
         if not self.renderer.is_on_canvas(*mouse_pos, self.canvas_x, self.canvas_y):
             return
@@ -2074,13 +2263,13 @@ class PixelArtApp:
             if self._marquee_state in ("idle", "selected") and not self._sel_contains(row, col):
                 zoom = self.renderer.zoom
                 pygame.draw.rect(self.screen, (0, 200, 255),
-                                 (self.canvas_x + col * zoom, self.canvas_y + row * zoom, zoom, zoom), 1)
+                                 (self.canvas_x + col * zoom, self.canvas_y + row * zoom, max(3, zoom), max(3, zoom)), 1)
             return
 
         if tool == "pick":
             zoom = self.renderer.zoom
-            cx = self.canvas_x + col * zoom + zoom // 2
-            cy = self.canvas_y + row * zoom + zoom // 2
+            cx = self.canvas_x + col * zoom + zoom / 2
+            cy = self.canvas_y + row * zoom + zoom / 2
             arm = max(8, zoom)
             pygame.draw.line(self.screen, (0, 0, 0),        (cx - arm, cy),     (cx + arm, cy),     2)
             pygame.draw.line(self.screen, (0, 0, 0),        (cx, cy - arm),     (cx, cy + arm),     2)
@@ -2091,11 +2280,17 @@ class PixelArtApp:
         if tool in ("brush", "erase") or (tool in ("line", "curve") and self._line_phase is None):
             self._draw_brush_outline(row, col, (0, 0, 0), self.panel.get_brush_footprint())
 
+    def _zoom_label(self):
+        z = self.renderer.zoom
+        return f"1/{round(1 / z)}x" if z < 1 else f"{z:g}x"
+
     def _status_text(self):
         layer = self.canvas.active_layer
-        parts = [f"{self.canvas.cols}x{self.canvas.rows}", f"{self.renderer.zoom}x",
+        parts = [f"{self.canvas.cols}x{self.canvas.rows}", self._zoom_label(),
                  f"[{layer.name}" + ("" if self.canvas.is_visible(layer) else " hidden")
                  + (f" +{len(self.canvas.target_layers()) - 1}" if len(self.canvas.target_layers()) > 1 else "") + "]"]
+        if layer.pivot is not None:
+            parts.append(f"pivot {layer.pivot[1]},{layer.pivot[0]}")
         hovered = self._hovered_cell()
         if hovered is not None:
             parts.append(f"x:{hovered[1]} y:{hovered[0]}")
@@ -2116,6 +2311,14 @@ class PixelArtApp:
             return "Drop to move it  (middle of a folder = put it inside)  Esc=cancel"
         if self._flash_text and pygame.time.get_ticks() < self._flash_until:
             return self._flash_text
+        if self._placing_pivot:
+            n = len(self.canvas.target_layers())
+            which = f"the {n} selected layers'" if n > 1 else "this layer's"
+            return f"PIVOT - click a pixel to put {which} pivot there  RClick=remove it  Esc=cancel"
+        if self.panel.get_hovered_canvas_slot_id() is not None:
+            n = len(self.panel.selected_canvas_slot_ids())
+            picked = f"{n} colours picked - H/S/V sliders shift them all  " if n > 1 else ""
+            return picked + "Click=edit colour  Ctrl+click=pick several  Shift+click=range  RClick=add to palette"
         tool = self.panel.tool
         if self._marquee_state == "floating":
             return "PASTED - drag to place  Enter/click outside=drop  Del=cancel  H/V=mirror"
@@ -2155,10 +2358,77 @@ class PixelArtApp:
 
     def _bar_buttons(self):
         """Top-bar buttons currently shown, left to right."""
-        buttons = [self.resize_btn, self.grid_btn]
+        buttons = [self.pivot_btn, self.show_pivot_btn, self.resize_btn, self.grid_btn]
         if self._sel_mask is not None or self._sel_pixels is not None:
             buttons = [self.deselect_btn, self.mirror_h_btn, self.mirror_v_btn] + buttons
         return buttons
+
+    # ------------------------------------------------------------------
+    # Sprite pivot
+    # ------------------------------------------------------------------
+
+    def _toggle_pivot_mode(self):
+        self._set_pivot_mode(not self._placing_pivot)
+
+    def _set_pivot_mode(self, on):
+        if on:
+            self._settle()
+            self._commit_pending_curve()
+        self._placing_pivot = on
+        self.pivot_btn.focused = on
+
+    def set_pivot(self, row, col=None):
+        """Put the pivot of every selected layer on pixel (row, col), or remove
+        it with set_pivot(None). Undo with Ctrl+Alt+Z, like other layer changes."""
+        pivot = None if row is None else (int(row), int(col))
+        if pivot is not None and not self.canvas.is_valid(*pivot):
+            return
+        layers = self.canvas.target_layers()
+        if all(layer.pivot == pivot for layer in layers):
+            return
+        with self._doc.action():
+            for layer in layers:
+                layer.pivot = pivot
+        many = f" on {len(layers)} layers" if len(layers) > 1 else ""
+        self._flash(f"Pivot set at x:{pivot[1]} y:{pivot[0]}{many}" if pivot else f"Pivot removed{many}")
+
+    def _toggle_show_pivot(self):
+        self._show_pivot = not self._show_pivot
+        self.show_pivot_btn.focused = self._show_pivot
+
+    def _draw_pivot(self):
+        """Crosshair on the selected layer's pivot (unless hidden), and a preview
+        under the mouse while placing it."""
+        marks = []
+        pivot = self.canvas.active_layer.pivot
+        if pivot is not None and self._show_pivot:
+            marks.append((pivot, (255, 0, 200)))
+        if self._placing_pivot:
+            hovered = self._hovered_cell()
+            if hovered is not None:
+                marks.append((hovered, (0, 200, 255)))
+        if not marks:
+            return
+        zoom = self.renderer.zoom
+        prev_clip = self.screen.get_clip()
+        self.screen.set_clip(self._view_area())
+        for (row, col), colour in marks:
+            x0, y0 = self.canvas_x + col * zoom, self.canvas_y + row * zoom
+            size = max(1, round(zoom))
+            cx, cy = round(x0 + zoom / 2), round(y0 + zoom / 2)
+            arm = max(8, round(zoom * 2.5))
+            gap = max(2, size // 2 + 2)
+            for (ax, ay), (bx, by) in (((cx - arm, cy), (cx - gap, cy)), ((cx + gap, cy), (cx + arm, cy)),
+                                       ((cx, cy - arm), (cx, cy - gap)), ((cx, cy + gap), (cx, cy + arm))):
+                pygame.draw.line(self.screen, (0, 0, 0), (ax, ay), (bx, by), 3)
+                pygame.draw.line(self.screen, colour, (ax, ay), (bx, by), 1)
+            cell = pygame.Rect(round(x0), round(y0), size, size)
+            if size >= 3:
+                pygame.draw.rect(self.screen, (0, 0, 0), cell.inflate(2, 2), 1)
+                pygame.draw.rect(self.screen, colour, cell, 1)
+            else:
+                pygame.draw.rect(self.screen, colour, cell)
+        self.screen.set_clip(prev_clip)
 
     def _toggle_grid(self):
         self._show_grid = not self._show_grid
